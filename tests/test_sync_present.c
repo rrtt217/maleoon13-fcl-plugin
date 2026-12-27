@@ -122,7 +122,7 @@ int main(void) {
     // Helper: submit GPU work signaling sem + fence, then call vkQueueSignalReleaseImageANDROID
     for (int mode = 0; mode < 2; mode++) {
         if (mode == 0) unsetenv("M13_SYNC_PRESENT");
-        else setenv("M13_SYNC_PRESENT", "0", 1);
+        else setenv("M13_SYNC_PRESENT", "1", 1);
 
         vkRF(dev, 1, &fence);
         vkRCB(cb, 0);
@@ -148,33 +148,33 @@ int main(void) {
         VkResult r = vkQSR(q, 1, &sem, img, &fd);
         double dt = now_ms() - t0;
         VkResult fs = vkGFS(dev, fence);
-        printf("mode=%d (sync=%d): r=%d fd=%d dt=%.2fms fenceStatus=%d\n", mode, mode == 0 ? 1 : 0, r, fd, dt, fs);
+        printf("mode=%d (sync=%d): r=%d fd=%d dt=%.2fms fenceStatus=%d\n", mode, mode == 1 ? 1 : 0, r, fd, dt, fs);
         if (r != VK_SUCCESS) { printf("SYNC_PRES_CALL_FAILED mode=%d\n", mode); return 7; }
 
         if (mode == 0) {
-            // Default M13_SYNC_PRESENT=1: wrapper waited on releaseFenceFd and converted to NO_FENCE (-1)
-            if (fd != -1) {
-                if (fd >= 0) close(fd);
-                printf("SYNC_PRES_EXPECTED_NOFENCE_FAILED fd=%d\n", fd);
-                return 8;
-            }
-            if (vkWF(dev, 1, &fence, VK_TRUE, 2000000000ULL) != VK_SUCCESS) {
-                printf("SYNC_PRES_FENCE_FAILED\n"); return 9;
-            }
-        } else {
-            // M13_SYNC_PRESENT=0: passthrough must still return valid vendor sync fd (>= 0)
+            // Default M13_SYNC_PRESENT=0: passthrough must return valid vendor sync fd (>= 0)
             if (fd < 0) {
                 printf("SYNC_PRES_PASSTHROUGH_FD_FAILED fd=%d\n", fd);
-                return 10;
+                return 8;
             }
             struct pollfd pfd = { fd, POLLIN, 0 };
             int pr = poll(&pfd, 1, 2000);
             close(fd);
             if (pr <= 0 || !(pfd.revents & POLLIN)) {
                 printf("SYNC_PRES_PASSTHROUGH_POLL_FAILED pr=%d\n", pr);
-                return 11;
+                return 9;
             }
             vkWF(dev, 1, &fence, VK_TRUE, 2000000000ULL);
+        } else {
+            // M13_SYNC_PRESENT=1: wrapper waited on releaseFenceFd and converted to NO_FENCE (-1)
+            if (fd != -1) {
+                if (fd >= 0) close(fd);
+                printf("SYNC_PRES_EXPECTED_NOFENCE_FAILED fd=%d\n", fd);
+                return 10;
+            }
+            if (vkWF(dev, 1, &fence, VK_TRUE, 2000000000ULL) != VK_SUCCESS) {
+                printf("SYNC_PRES_FENCE_FAILED\n"); return 11;
+            }
         }
     }
 

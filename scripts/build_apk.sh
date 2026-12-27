@@ -32,12 +32,16 @@ if [ "${SKIP_VENDOR_COLLECT:-0}" != "1" ]; then
     "$ROOT/scripts/collect_vendor_libs.sh" "$BUILD/vendor_libs"
 fi
 
-# 3) 编译 C 包装层
+# 3) 编译 C 包装层与异步呈现 Loader Shim
 clang -shared -fPIC -O2 -Wall -Wno-unused-function \
     -I"$INC" -I"$ROOT/src" \
     "$ROOT/src/maleoon_fcl.c" "$ROOT/src/divisor_emul.c" \
     -o "$BUILD/libmaleoon_wrap.so" -ldl
-echo "[1/5] 编译 libmaleoon_wrap.so 完成"
+clang -shared -fPIC -O2 -Wall -Wno-unused-function \
+    -I"$INC" \
+    "$ROOT/src/m13_vkloader.c" \
+    -o "$BUILD/libm13_vkloader.so" -ldl
+echo "[1/5] 编译 libmaleoon_wrap.so + libm13_vkloader.so 完成"
 
 # 4) Java 编译与 D8 dex
 rm -rf "$BUILD/classes" "$BUILD/stub_cls" "$BUILD/dex" "$BUILD/stubs"
@@ -67,6 +71,7 @@ libs = ['libhvgr_vendor_orig.so','libbishenggpucompiler_v200.so','libc_secshared
 with zipfile.ZipFile(out, 'a', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
     z.write(os.path.join(build, 'dex', 'classes.dex'), 'classes.dex')
     z.write(os.path.join(build, 'libmaleoon_wrap.so'), 'lib/arm64-v8a/libmaleoon_wrap.so')
+    z.write(os.path.join(build, 'libm13_vkloader.so'), 'lib/arm64-v8a/libm13_vkloader.so')
     for l in libs:
         p = os.path.join(vdir, l)
         if not os.path.isfile(p):

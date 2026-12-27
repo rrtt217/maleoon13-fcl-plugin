@@ -18,7 +18,7 @@ Maleoon 910 的原厂闭源驱动 `vulkan.hvgr_v200.so` 内部包含大量 Vulka
 | HMI / GIPA / GDPA 拦截与系统扩展保留 | `src/maleoon_fcl.c` | 保留系统 `libvulkan.so` 的原生 `VK_KHR_swapchain`、`VK_KHR_android_surface` 等 loader 扩展 |
 | 解锁 `apiVersion 1.3.0` 与 9 项原厂隐藏扩展/特性 | `src/maleoon_fcl.c` | 解锁 `VK_KHR_dynamic_rendering`、`VK_KHR_copy_commands2`、`VK_KHR_maintenance4`、`VK_EXT_extended_dynamic_state`、`VK_EXT_extended_dynamic_state2`、`VK_EXT_private_data`、`VK_EXT_pipeline_creation_cache_control`、`VK_EXT_subgroup_size_control`、`VK_EXT_shader_demote_to_helper_invocation`、`VK_KHR_shader_terminate_invocation`、`VK_KHR_shader_integer_dot_product`、`VK_EXT_tooling_info`；修复 `Vulkan13Properties::maxBufferSize=0`；补全 KHR/EXT 别名映射 |
 | 华为原厂 `super_cache` 磁盘管线缓存 | `src/maleoon_fcl.c` | `vkCreateDevice` 后自动调用原厂 `vkSetDeviceCacheDirHUAWEI` 启用持久化管线缓存（优先 `<app_cache>/m13_vk_cache`，支持 `M13_SHADER_CACHE=0` 关闭或 `M13_SHADER_CACHE_DIR` 覆盖），大幅缩短二次启动与切换光影编译耗时 |
-| 同步呈现防闪回（`TextureView`/HWUI 同步修复） | `src/maleoon_fcl.c` | 拦截 `vkQueueSignalReleaseImageANDROID`，在把交换链图像交给 `SurfaceTexture::queueBuffer` 前先 `poll` 等待 Vulkan `releaseFenceFd` 完成并置为 `NO_FENCE(-1)`，规避华为 `latch_unsignaled=1` + FCL `TextureView`（Skia GL）合成路径卡顿时整帧含 HUD 倒退闪回与 `gpu complete is not signaled`（默认开启，可设 `M13_SYNC_PRESENT=0` 关闭） |
+| 异步呈现 Loader Shim 防闪回（满帧率） | `src/m13_vkloader.c` | 同包附带 `libm13_vkloader.so`（通过 FCL `VKSHIM_ENABLE=1` + `VKSHIM_LOADER_PATH` 或 `-Dorg.lwjgl.vulkan.libname` 启用）；位于系统 `libvulkan.so` 上层，建 Swapchain 时自动 `+1` 缓冲并将 `ANativeWindow::queueBuffer` 交给独立后台 FIFO 线程 `poll(releaseFenceFd)` 完毕后再以 `NO_FENCE(-1)` 提交，消除华为 `latch_unsignaled=1` + `TextureView` 整帧闪回且保持 CPU/GPU 满流水线并行；另保留 ICD 侧同步兜底开关 `M13_SYNC_PRESENT=1`（默认关闭） |
 | 解锁 `vertexPipelineStoresAndAtomics` | `src/maleoon_fcl.c` (`ensure_loaded`) | 进程内 `mprotect` 将原厂驱动偏移 `0x2c6fec`、`0x2c7114` 两处 `cbnz` 改为 `NOP`（先校验机器码），并在特性查询/建 device 中上报 |
 | `protectedMemory` 修正与 mutex 生命周期保护 | `src/maleoon_fcl.c` | 上报 `protectedMemory=false`；隔离命名空间内将 `pthread_mutex_destroy` 改为空操作，规避退出时 SIGABRT |
 | `VK_KHR_push_descriptor` 软件模拟 | `src/maleoon_fcl.c` | 池分配 + 增量合并缓存 + 布局干扰清理 + CB 生命周期回收 + 未使用时无锁原子快路径透传（MC 26.2–26.3 需要，26.4 起零锁透传） |
@@ -76,7 +76,7 @@ maleoon13-fcl-plugin/
 ```
 `tests/redirect_isolated.c` 通过 linker 内部接口创建与 FCL `hook.c` 相同参数的隔离命名空间（`type=3`、`ld_lib_path=NULL`、`default_lib_path=DRIVER_PATH`、`permitted_paths=NULL`）加载插件，并在**不设置 `LD_LIBRARY_PATH`、不预加载外部 mutex shim** 的条件下做真 GPU 测试。
 
-默认包含 9 项测试：
+默认包含 10 项测试：
 1. `test_all`：动态渲染清屏像素精确 + push 多轮与 CB reset 回收。
 2. `test_div`：divisor=2 直接绘制像素精确 + `ResetCommandPool`/`DestroyCommandPool`/`DestroyDevice` 生命周期与显存回收。
 3. `test_push_incr`：push 增量保留（第二次只推 binding 0，binding 1/2 保留）。
@@ -85,7 +85,8 @@ maleoon13-fcl-plugin/
 6. `test_fmt_subst`：SNORM 渲染目标替换后含负值采样回读精确 + `pNext` 不可变校验 + 普通 SNORM 贴图保持原生布局。
 7. `test_comp_dump`：compute 批处理编译快速路径 + 混合批次失败回退转储。
 8. `test_vk13_ext`：新解锁的 Vulkan 1.3 扩展/特性（`maxBufferSize`、PrivateDataEXT、CacheControl、EDS1+2 动态剔除渲染）及 `HUAWEI super_cache` 跨 Device 磁盘缓存命中加速。
-9. `test_sync_present`：`vkQueueSignalReleaseImageANDROID` 拦截同步等待（默认 `M13_SYNC_PRESENT=1` 等待完成转 `NO_FENCE`，`M13_SYNC_PRESENT=0` 原样透传 vendor fence）。
+9. `test_sync_present`：`vkQueueSignalReleaseImageANDROID` 同步兜底开关双向验证（默认透传 vendor fence，`M13_SYNC_PRESENT=1` 等待完成转 `NO_FENCE`）。
+10. `test_async_loader`：`libm13_vkloader.so` 上层 Loader 转发、自动关闭 ICD 同步等待、渲染线程非阻塞 `queueBuffer` 移交、后台 FIFO 保序 `NO_FENCE(-1)` 提交及卸载排空还原。
 
 若要对**最终打包签名后的 APK 抽出的库**做闭环测试：
 ```sh

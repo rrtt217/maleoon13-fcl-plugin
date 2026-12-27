@@ -1553,8 +1553,8 @@ static const struct Alias kAliases[] = {
 
 static bool m13_sync_present_enabled(void) {
     const char *v = getenv("M13_SYNC_PRESENT");
-    if (!v || !v[0]) return true;
-    return !(strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "false") == 0);
+    if (!v || !v[0]) return false;
+    return (strcmp(v, "1") == 0 || strcmp(v, "on") == 0 || strcmp(v, "true") == 0);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL m13_QueueSignalReleaseImageANDROID(
