@@ -14,9 +14,13 @@
 ## 3. 原厂驱动内部关键点（真机/反汇编核实）
 - `vk_icdNegotiateLoaderICDInterfaceVersion` 硬编码返回 `3`。
 - `vkCreateDevice` 内的校验器（偏移 `0x341148`）后有两处失败 `cbnz` 分支：`0x2c6fec`（机器码 `0x350006c0`）和 `0x2c7114`（`0x35fffd80`）。`ensure_loaded()` 校验机器码匹配后进程内改为 NOP（`0xd503201f`），解锁 `vertexPipelineStoresAndAtomics`（实测硬件与毕昇均支持，GPU 原子写结果精确）。
-- `GDPA` 核心 Vulkan 1.3 命令是**非 KHR 名**（如 `vkCmdBeginRendering`、`vkQueueSubmit2`），带 KHR 后缀名反而 NULL，故用别名表映射。
+- `GDPA` 核心 Vulkan 1.3 命令是**非 KHR/EXT 名**（如 `vkCmdBeginRendering`、`vkQueueSubmit2`、`vkCmdSetCullMode`、`vkCreatePrivateDataSlot`），带 KHR/EXT 后缀名反而 NULL，故用别名表映射。
+- 实测验证原厂驱动隐藏了完整的 `VK_EXT_extended_dynamic_state`、`VK_EXT_extended_dynamic_state2`、`VK_EXT_private_data`、`VK_EXT_pipeline_creation_cache_control`、`VK_EXT_subgroup_size_control`（支持 `requiredSubgroupSize=32/64`）、`VK_EXT_shader_demote_to_helper_invocation`、`VK_KHR_shader_terminate_invocation`、`VK_KHR_shader_integer_dot_product`、`VK_EXT_tooling_info`；同时修复了原厂 `VkPhysicalDeviceVulkan13Properties::maxBufferSize == 0` 漏填问题。
+- 实测确认**不可用**的特性（禁止伪造）：`shaderInt64` 与 `VK_EXT_shader_atomic_float` 触发毕昇 LLVM 后端崩溃；`logicOp` 与 `dualSrcBlend` 硬件静默失效。
+- 原厂导出的私有接口 `vkSetDeviceCacheDirHUAWEI(VkDevice, const char*)` 可开启内部 `super_cache` 磁盘管线缓存（即使应用未传 `VkPipelineCache`，跨 Device 二次编译实测从 ~7-10ms 降至 <0.1ms）。
 
-## 4. 各模拟层实现细节
-- **push_descriptor**：剥 `PUSH_DESCRIPTOR_BIT` 建真布局并跟踪；每次 push 从池分配真集合并把合并缓存后的全量 writes 写入后绑定到对应 set 槽位；未推送的 binding 保留缓存旧值，布局变更、被不兼容 bind 干扰或 CB 重置时清空。MC 26.4 运行中 push 调用为 0。
-- **divisor**：管线创建剥 `VkPipelineVertexInputDivisorStateCreateInfoEXT` 节点并记录规则；伴随 CB `expCb` 录 compute 展开 dispatch + 内存屏障。直接 draw 参数已知；间接 draw 由 compute shader 读间接缓冲 `instanceCount`（word+1）与 `firstInstance`（word+3）展开，带 `maxDstElem` 片界保护。draw 前替换顶点绑定、draw 后恢复原绑定；`vkQueueSubmit`/`2` 提交时把非空 `expCb` 插在原 CB 前。
-- **SNORM → FP16**：6 种 SNORM 原厂格式 `optimalFeatures=0x1d403`（支持采样与线性过滤，不支持 `COLOR_ATTACHMENT`/`BLEND`）。映射为同通道数 FP16（均支持颜色附件、混合、采样与线性过滤）；仅带 `COLOR_ATTACHMENT` usage 的 Image 被替换并记录句柄，普通 SNORM 贴图保持原生格式；格式查询、视图、RenderPass、管线颜色格式同步替换。SNORM 与 FP16 在 SPIR-V 中采样类型都是浮点 `sampler2D`，shader 解码无需修改。
+## 4. 各模拟层与性能优化要点
+- **零触发快路径与 O(1) 哈希表**：`g_cbs`、`g_pls`、`g_subImages`、`g_dcbs`、`g_pipes` 均采用 256 桶开散列哈希表；未创建 push layout 或 divisor 管线时，高频 `CmdBindDescriptorSets` / `CmdDraw*` / `QueueSubmit*` 走原子无锁透传。
+- **push_descriptor**：剥 `PUSH_DESCRIPTOR_BIT` 建真布局并跟踪；每次 push 从池分配真集合并把合并缓存后的全量 writes 写入后绑定到对应 set 槽位（`<=32` 写入走栈快速路径）；未推送的 binding 保留缓存旧值，布局变更、被不兼容 bind 干扰或 CB 重置时清空。MC 26.4 运行中 push 调用为 0。
+- **divisor**：管线创建剥 `VkPipelineVertexInputDivisorStateCreateInfoEXT` 节点并记录规则；伴随 CB `expCb` 仅在开启时绑定一次 compute 管线，按直接绘制实例数动态计算 workgroup 数量，并在 `vkEndCommandBuffer` 前合并插入单条 `COMPUTE -> VERTEX_INPUT` 内存屏障。直接 draw 参数已知；间接 draw 区分 `mode=1`（`VkDrawIndirectCommand` `firstInstance` 在 `word+3`）与 `mode=2`（`VkDrawIndexedIndirectCommand` `firstInstance` 在 `word+4`），带 `maxDstElem` 片界保护。拦截 `vkCreateBuffer` 为顶点/间接缓冲自动追加 `STORAGE_BUFFER_BIT`；完整挂接 `Reset/DestroyCommandPool` 与 `DestroyDevice` 回收 Scratch 显存。
+- **SNORM → FP16**：7 种 SNORM 原厂格式（含 `R8G8B8_SNORM`）不支持 `COLOR_ATTACHMENT`/`BLEND`。映射为同通道数 FP16（均支持颜色附件、混合、采样与线性过滤）；仅带 `COLOR_ATTACHMENT` usage 的 Image 与对应 `ImageFormatProperties` 查询被替换，普通 SNORM 贴图保持原生格式；绝不修改调用方只读 `pNext` 链。
