@@ -11,6 +11,8 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <fcntl.h>
+#include <errno.h>
+#include <poll.h>
 #include <dlfcn.h>
 #include <vulkan/vulkan.h>
 #include "divisor_emul.h"
@@ -57,6 +59,11 @@ static PFN_vkCreateRenderPass2 real_CreateRenderPass2;
 static PFN_vkCreateShaderModule real_CreateShaderModule;
 static PFN_vkDestroyShaderModule real_DestroyShaderModule;
 static PFN_vkCreateComputePipelines real_CreateComputePipelines;
+
+typedef VkResult (VKAPI_PTR *PFN_vkQueueSignalReleaseImageANDROID)(
+    VkQueue queue, uint32_t waitSemaphoreCount, const VkSemaphore *pWaitSemaphores,
+    VkImage image, int *pNativeFenceFd);
+static PFN_vkQueueSignalReleaseImageANDROID real_QueueSignalReleaseImageANDROID = NULL;
 
 static PFN_vkVoidFunction dev_proc(VkDevice dev, const char *name) {
     if (!real_gdpa) real_gdpa = (GdpaFn)dlsym(real_lib, "vkGetDeviceProcAddr");
@@ -110,6 +117,7 @@ void m13_stat_tick(void) {
     last = now;
     uint32_t v[16];
     for (int i = 0; i < 16; i++) v[i] = __sync_lock_test_and_set(&g_m13_stats[i], 0);
+    uint32_t syncPres = __sync_lock_test_and_set(&g_m13_stats[17], 0);
     pthread_mutex_unlock(&statLock);
     time_t wt = time(NULL);
     struct tm tmv;
@@ -117,8 +125,8 @@ void m13_stat_tick(void) {
     char ts[16]; strftime(ts, sizeof(ts), "%H:%M:%S", &tmv);
     char b[512];
     int n = snprintf(b, sizeof(b),
-        "[m13-stat %s +%lds] push(calls=%u w=%u reemit=%u reset=%u err=%u) bindDS=%u draws(d=%u idx=%u ind=%u iind=%u) divExp(d=%u i=%u miss=%u) pipeErr=%u submit=%u fmtSubst=%u\n",
-        ts, dt, v[0], v[1], v[2], v[3], v[5], v[4], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+        "[m13-stat %s +%lds] push(calls=%u w=%u reemit=%u reset=%u err=%u) bindDS=%u draws(d=%u idx=%u ind=%u iind=%u) divExp(d=%u i=%u miss=%u) pipeErr=%u submit=%u fmtSubst=%u syncPres=%u\n",
+        ts, dt, v[0], v[1], v[2], v[3], v[5], v[4], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], syncPres);
     write(2, b, n);
 }
 
@@ -1543,6 +1551,47 @@ static const struct Alias kAliases[] = {
     { NULL, NULL }
 };
 
+static bool m13_sync_present_enabled(void) {
+    const char *v = getenv("M13_SYNC_PRESENT");
+    if (!v || !v[0]) return true;
+    return !(strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "false") == 0);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL m13_QueueSignalReleaseImageANDROID(
+    VkQueue queue, uint32_t waitSemaphoreCount, const VkSemaphore *pWaitSemaphores,
+    VkImage image, int *pNativeFenceFd) {
+    PFN_vkQueueSignalReleaseImageANDROID fn = __atomic_load_n(&real_QueueSignalReleaseImageANDROID, __ATOMIC_ACQUIRE);
+    if (!fn && g_first_dev) fn = (PFN_vkQueueSignalReleaseImageANDROID)dev_proc(g_first_dev, "vkQueueSignalReleaseImageANDROID");
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+
+    VkResult r = fn(queue, waitSemaphoreCount, pWaitSemaphores, image, pNativeFenceFd);
+    if (r == VK_SUCCESS && pNativeFenceFd && *pNativeFenceFd >= 0 && m13_sync_present_enabled()) {
+        static int loggedOnce = 0;
+        if (!__atomic_exchange_n(&loggedOnce, 1, __ATOMIC_RELAXED)) {
+            log_msg("[m13] present sync active (M13_SYNC_PRESENT=1, waiting on releaseFenceFd before queueBuffer)\n");
+        }
+        struct pollfd pfd;
+        pfd.fd = *pNativeFenceFd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr;
+        do {
+            pr = poll(&pfd, 1, 2000);
+        } while (pr < 0 && errno == EINTR);
+        if (pr > 0 && (pfd.revents & POLLIN)) {
+            // GPU work for this swapchain image is complete; hand NO_FENCE (-1) to SurfaceTexture/HWUI
+            // so HWUI/SurfaceFlinger (latch_unsignaled=1) never samples an in-flight buffer or stalls GLES.
+            close(*pNativeFenceFd);
+            *pNativeFenceFd = -1;
+            inc_stat(17);
+            m13_stat_tick();
+        } else if (pr == 0) {
+            log_msg("[m13] WARNING: present sync fence poll timed out (2000ms)\n");
+        }
+    }
+    return r;
+}
+
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetDeviceProcAddr(VkDevice dev, const char *name) {
     if (!name) return NULL;
     if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)m13_GetDeviceProcAddr;
@@ -1570,6 +1619,12 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetDeviceProcAddr(VkDevice d
     if (!strcmp(name, "vkCreateShaderModule")) return (PFN_vkVoidFunction)m13_CreateShaderModule;
     if (!strcmp(name, "vkDestroyShaderModule")) return (PFN_vkVoidFunction)m13_DestroyShaderModule;
     if (!strcmp(name, "vkCreateComputePipelines")) return (PFN_vkVoidFunction)m13_CreateComputePipelines;
+    if (!strcmp(name, "vkQueueSignalReleaseImageANDROID")) {
+        PFN_vkQueueSignalReleaseImageANDROID realFn = (PFN_vkQueueSignalReleaseImageANDROID)dev_proc(dev, name);
+        if (!realFn) return NULL;
+        __atomic_store_n(&real_QueueSignalReleaseImageANDROID, realFn, __ATOMIC_RELEASE);
+        return (PFN_vkVoidFunction)m13_QueueSignalReleaseImageANDROID;
+    }
     PFN_vkVoidFunction dp = div_GetDeviceProcAddr(dev, name);
     if (dp) return dp;
 
