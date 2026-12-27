@@ -1,0 +1,53 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set=0, binding=0) readonly buffer SrcBuf { uint data[]; } src;
+layout(set=0, binding=1) buffer DstBuf { uint data[]; } dst;
+layout(set=0, binding=2) readonly buffer IndBuf { uint data[]; } ind;
+// Push constants: 12 uint32 = 48 bytes
+layout(push_constant) uniform PC {
+    uint srcByteOffset;
+    uint dstByteOffset;
+    uint strideWords;
+    uint divisor;
+    uint firstInstance;   // direct mode
+    uint instanceCount;   // direct mode
+    uint indByteOffset;   // byte offset of first indirect command in ind buffer
+    uint indStrideWords;  // stride between indirect commands in uint32 words
+    uint drawCount;       // number of indirect commands (1 for direct mode)
+    uint maxDstElem;      // max destination element index allowed (slice guard)
+    uint mode;            // 0 = direct, 1 = indirect
+    uint pad0;
+} pc;
+
+void copy_elem(uint srcIdx, uint dstIdx) {
+    if (dstIdx >= pc.maxDstElem) return;
+    uint srcW = (pc.srcByteOffset >> 2) + srcIdx * pc.strideWords;
+    uint dstW = (pc.dstByteOffset >> 2) + dstIdx * pc.strideWords;
+    for (uint w = 0; w < pc.strideWords; w++) {
+        dst.data[dstW + w] = src.data[srcW + w];
+    }
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint totalThreads = gl_NumWorkGroups.x * 64u;
+    if (pc.mode == 0u) {
+        for (uint i = tid; i < pc.instanceCount; i += totalThreads) {
+            uint srcIdx = (pc.divisor == 0u) ? pc.firstInstance : (pc.firstInstance + i / pc.divisor);
+            uint dstIdx = pc.firstInstance + i;
+            copy_elem(srcIdx, dstIdx);
+        }
+    } else {
+        for (uint d = 0; d < pc.drawCount; d++) {
+            uint baseW = (pc.indByteOffset >> 2) + d * pc.indStrideWords;
+            uint instCount = ind.data[baseW + 1u];
+            uint firstInst = ind.data[baseW + 3u];
+            if (instCount > 65536u) instCount = 65536u;
+            for (uint i = tid; i < instCount; i += totalThreads) {
+                uint srcIdx = (pc.divisor == 0u) ? firstInst : (firstInst + i / pc.divisor);
+                uint dstIdx = firstInst + i;
+                copy_elem(srcIdx, dstIdx);
+            }
+        }
+    }
+}

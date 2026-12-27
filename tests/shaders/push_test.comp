@@ -1,0 +1,11 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set=0, binding=0) buffer OutBuf { uint outv[64]; } outb;
+layout(set=1, binding=0) uniform PushU { uint mulv; uint addv; } pu;
+layout(set=1, binding=1) readonly buffer PushS { uint vals[16]; } inb;
+layout(set=1, binding=2) uniform usampler2D tex;
+layout(push_constant) uniform PC { uint idx; } pc;
+void main() {
+    uint t = texelFetch(tex, ivec2(0, 0), 0).r;
+    outb.outv[pc.idx] = inb.vals[3] * pu.mulv + pu.addv + t;
+}

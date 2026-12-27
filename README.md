@@ -1,0 +1,102 @@
+# Maleoon 910 Vulkan 1.3 解锁与兼容 FCL 自定义驱动插件
+
+本项目是一个 **FoldCraftLauncher (FCL) 自定义驱动插件** 的完整源码工程，用于在华为 Maleoon 910（`hvgr_v200`）GPU 上解锁并兼容运行 Minecraft Java 版（`renderpearl` 原生 Vulkan 后端）及 Iris 光影。
+
+## 1. 背景与核心原理
+
+Maleoon 910 的原厂闭源驱动 `vulkan.hvgr_v200.so` 内部包含大量 Vulkan 1.3 核心实现，但被硬编码在接口层与版本校验上（对外报告 `1.2.231`，ICD interface version 固定返回 `3`），且部分扩展/特性存在缺失或校验限制。本插件通过 FCL 的自定义驱动机制，在不修改系统驱动文件的前提下，在**隔离 driver 命名空间（driverNs）**内以包装层方式介入系统 loader 与原厂 ICD 之间。
+
+核心链路（已在真机验证）：
+1. 系统 loader 调 `HMI` → `methods->open("vk0")` 获取 `hw_device_t`；
+2. 本包装层暴露 `HMI`，将其 `methods[0]` 替换为 `my_hal_open`：调用原厂 `open` 后复制结构体，仅把偏移 `0x88`（第 17 个槽位）的 GIPA 替换为 `m13_GetInstanceProcAddr`；
+3. 系统 loader 随后的 `vkCreateInstance`/`vkCreateDevice`/`vkGetDeviceProcAddr` 及设备命令分发均通过本包装层转发到原厂驱动。
+
+## 2. 实现的功能与源码对应
+
+| 功能 | 实现位置 | 说明 |
+|---|---|---|
+| HMI / GIPA / GDPA 拦截与系统扩展保留 | `src/maleoon_fcl.c` | 保留系统 `libvulkan.so` 的原生 `VK_KHR_swapchain`、`VK_KHR_android_surface` 等 loader 扩展 |
+| 解锁 `apiVersion 1.3.0`、`VK_KHR_dynamic_rendering`、`VK_KHR_copy_commands2`、`VK_KHR_maintenance4` | `src/maleoon_fcl.c` | 把解锁扩展从传给原厂驱动的列表剥离，经 `pNext` 注入特性位；KHR 函数名映射到原厂非 KHR GDPA 函数 |
+| 解锁 `vertexPipelineStoresAndAtomics` | `src/maleoon_fcl.c` (`ensure_loaded`) | 进程内 `mprotect` 将原厂驱动偏移 `0x2c6fec`、`0x2c7114` 两处 `cbnz` 改为 `NOP`（先校验机器码），并在特性查询/建 device 中上报 |
+| `protectedMemory` 修正与 mutex 生命周期保护 | `src/maleoon_fcl.c` | 上报 `protectedMemory=false`；隔离命名空间内将 `pthread_mutex_destroy` 改为空操作，规避退出时 SIGABRT |
+| `VK_KHR_push_descriptor` 软件模拟 | `src/maleoon_fcl.c` | 池分配 + 增量合并缓存 + 布局干扰清理 + CB 生命周期回收（MC 26.2–26.3 需要，26.4 起不使用） |
+| `VK_EXT_vertex_attribute_divisor` 软件模拟 | `src/divisor_emul.c`、`src/divisor_expand.comp` | compute 预展开实例顶点属性；支持直接 draw 与 `vkCmdDrawIndirect`/`vkCmdDrawIndexedIndirect`；draw 后恢复原绑定；提交时插入伴随 CB |
+| SNORM 渲染目标 → FP16 透明格式替代 | `src/maleoon_fcl.c`、`src/fmt_sub.h` | 6 种不支持 `COLOR_ATTACHMENT` 的 SNORM 格式映射到同通道数 FP16；仅替换带 `COLOR_ATTACHMENT` usage 的 Image（普通 SNORM 贴图保持原生字节布局）；同步替换查询/视图/RenderPass/管线格式 |
+| 统计与失败 compute 现场抓取 | `src/maleoon_fcl.c` | `[m13-stat]` 每 3 秒增量统计；compute 创建失败时写出 `/sdcard/FCL/m13_dump_<序号>.{spv,txt,spec}` |
+
+## 3. 目录结构
+
+```
+maleoon13-fcl-plugin/
+├── README.md                         # 项目总说明
+├── LICENSE-NOTICE.md                 # 许可与第三方闭源组件说明
+├── AndroidManifest.xml               # FCL 插件元数据与版本号
+├── java/com/mio/plugin/maleoonwrap/  # 带 LAUNCHER intent-filter 的 Activity（FCL 扫描插件必需）
+├── src/                              # C 包装层与 SPIR-V 源码
+├── config/maleoon.keystore           # 自建 APK 签名密钥库（见下方签名说明）
+├── scripts/                          # 构建、厂商库收集、SPIR-V 头生成脚本
+├── tests/                            # 隔离命名空间 GPU 回归测试套件
+└── docs/ARCHITECTURE.md              # 逆向要点与实现细节参考
+```
+
+## 4. 构建环境（Termux）
+
+在 Android 的 Termux（bionic 环境）中执行，依赖工具：
+`clang`、`glslangValidator`、`aapt2`、`d8`、`apksigner`、`openjdk-21`（`javac`/`jar`）、`python3`。
+
+头文件目录自动探测顺序：环境变量 `VULKAN_INCLUDE_DIR` → `$HOME/maleoon13/hdrs/include` → Termux 默认 include（`$PREFIX/include`）。
+原厂驱动来源默认 `$HOME/hvgr`（含 `vulkan.hvgr_v200.so` 和 `libbishenggpucompiler_v200.so`），可通过 `export VENDOR_DIR=/path/to/libs` 覆盖。
+
+### 一键构建
+```sh
+./scripts/build_apk.sh
+```
+输出：`build/out/Maleoon-VK13-FCL-Driver-<versionName>.apk`（版本号自动读取 `AndroidManifest.xml`）。
+
+若修改了 `src/divisor_expand.comp`，先重生成内嵌 SPIR-V 头再打包（也可 `./scripts/build_apk.sh --regen-spv` 一步完成）：
+```sh
+./scripts/gen_spv_header.sh
+./scripts/build_apk.sh
+```
+`src/divisor_spv.h` 已随包附带预生成版本，没改 `.comp` 时直接构建即可。
+
+### 签名说明（同签名覆盖升级必需）
+`config/maleoon.keystore` 是本项目自建的签名密钥，保证不同次构建的版本可同签名覆盖安装：
+- alias：`maleoon`
+- storepass / keypass：`maleoon123`
+（这是公开的测试密钥，不含任何个人凭证；如需分发可换为自己的密钥并同步修改 `scripts/build_apk.sh` 中的参数。）
+
+## 5. 回归测试（隔离 driverNs）
+
+在 Termux 中运行：
+```sh
+./tests/run_tests.sh
+```
+`tests/redirect_isolated.c` 通过 linker 内部接口创建与 FCL `hook.c` 相同参数的隔离命名空间（`type=3`、`ld_lib_path=NULL`、`default_lib_path=DRIVER_PATH`、`permitted_paths=NULL`）加载插件，并在**不设置 `LD_LIBRARY_PATH`、不预加载外部 mutex shim** 的条件下做真 GPU 测试。
+
+默认包含 7 项测试：
+1. `test_all`：动态渲染清屏像素精确 + push 多轮与 CB reset 回收。
+2. `test_div`：divisor=2 直接绘制像素精确。
+3. `test_push_incr`：push 增量保留（第二次只推 binding 0，binding 1/2 保留）。
+4. `test_div_ind`：divisor=2 下 `vkCmdDrawIndirect` / `vkCmdDrawIndexedIndirect` 精确。
+5. `test_vp_loader`：系统 loader 下查询 `vertexPipelineStoresAndAtomics=1` 并成功开启。
+6. `test_fmt_subst`：SNORM 渲染目标替换后含负值采样回读精确 + 普通 SNORM 贴图保持原生布局。
+7. `test_comp_dump`：模拟 compute 编译失败，验证转储文件写出（测试后自动清理本次测试新增的 dump 文件）。
+
+若要对**最终打包签名后的 APK 抽出的库**做闭环测试：
+```sh
+mkdir -p build/apk_extracted
+unzip -j build/out/Maleoon-VK13-FCL-Driver-*.apk 'lib/arm64-v8a/*.so' -d build/apk_extracted
+DRIVER_SO_DIR="$PWD/build/apk_extracted" ./tests/run_tests.sh
+```
+
+## 6. 在 FCL 中的使用与已知边界
+
+- 安装后在 FCL「插件管理」确认启用，版本设置驱动选 **`Maleoon 910 VK1.3 Wrap`**，并**关闭「使用系统 Vulkan 驱动」**。
+- 「跳过 Vulkan 检测」建议开启（FCL 自带检测脚本对自定义驱动 hook 可能误报 `linker hook inactive`，不影响游戏实际加载）。
+- **MC 26.4+**：默认 `preferredGraphicsBackend: "default"` 即自动进入原生 Vulkan，且不启用 `push_descriptor` 与 `dynamic_rendering`（包装层模拟零触发）。
+- **MC 26.2–26.3**：把 `preferredGraphicsBackend` 设为 `"vulkan"`；Iris 需要的 `vertexPipelineStoresAndAtomics` 已由插件解锁。
+- 实测可在 26.4.1 原生 Vulkan 正常出画面的光影：**BSL v10.1.10、photon v1.4、MakeUp-UltraFast 9.6b、Nostalgia v5.1、Sundial-Lite v1.3.0**。
+- **硬件上限不支持伪造**：光追（无 RT 硬件调度）、FP64（无硬件 fp64）；`maxComputeSharedMemorySize = 32768`（32KB）。
+- **Iris Vulkan 后端自身的实验性**：部分重型 dev 版光影在 Iris 的 Vulkan 转换链上有语义兼容问题（可能编译通过但黑屏），属于 Iris 上游 Vulkan 后端范畴。
+- **统一内存压力**：GPU 显存与 JVM 堆共用系统内存，堆分配过大（>3.5GB）叠加超大光影编译峰值可能触发系统 LMK 杀进程。

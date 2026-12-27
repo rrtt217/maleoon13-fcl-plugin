@@ -1,0 +1,5 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set=0, binding=0) uniform sampler2D tex;
+layout(set=0, binding=1) buffer OutBuf { float vals[4]; } outb;
+void main() { outb.vals[0] = texelFetch(tex, ivec2(0,0), 0).r; outb.vals[1] = texelFetch(tex, ivec2(0,0), 0).g; outb.vals[2] = texelFetch(tex, ivec2(0,0), 0).b; outb.vals[3] = texelFetch(tex, ivec2(0,0), 0).a; }

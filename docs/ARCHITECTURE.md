@@ -1,0 +1,22 @@
+# 架构与逆向实现要点参考
+
+## 1. FCL 自定义驱动加载链与拦截点
+- FCL `PluginManager.fullScan` 用 `pm.queryIntentActivities(Intent(ACTION_MAIN), GET_META_DATA)` 扫描插件，所以必须带含 `MAIN`+`LAUNCHER` 的 `MainActivity` 和 `classes.dex`。
+- Manifest 需要 `fclPlugin=true`、`driver`、`driver_lib`、`driver_gpu`。Maleoon 的 `driver_gpu` 必须填 **`any`**（`mali`/`adreno` 按 GL_VENDOR/RENDERER 匹配会拒绝 Maleoon）。
+- FCL `liblinkerhook.so` 创建隔离 `driverNs`（`ld_lib_path=NULL`、`default_lib_path=DRIVER_PATH`、`permitted_paths=NULL`、类型 `SHARED_ISOLATED=3`），加载 `/system/lib64/libvulkan.so` 保留 loader 的 `VK_KHR_swapchain` 等原生扩展；hook `android_dlopen_ext`：**文件名含 `"vulkan."` 子串**时替换为 `driver_lib` 句柄。
+- **自引用陷阱**：包装层内部 `dlopen("vulkan.hvgr_v200.so")` 会再次命中 hook 拿到自身导致死循环。必须把原驱动重命名为 `libhvgr_vendor_orig.so` 打包。同时包装层从同目录预加载毕昇编译器与支撑库（隔离命名空间内 `LD_LIBRARY_PATH` 不生效）。
+
+## 2. 原驱动 HAL 结构与 GIPA 替换
+- 系统 `libvulkan.so` 调 `dlsym(handle, "HMI")`，再调 `HMI->methods->open(module, "vk0", &dev)`（`id` 必须为 `"vk0"`）。
+- `open` 返回的结构体中 `0x70` 是 close，**`0x88`（第 17 个 qword）是 GIPA**。
+- 包装层复制前 64 字节构造 `HMI` 并替换 `methods[0]` 为 `my_hal_open`：`my_hal_open` 调原 `open` 后复制 32 个 qword 到自有缓冲，只把第 17 个 qword 换成 `m13_GetInstanceProcAddr`。
+
+## 3. 原厂驱动内部关键点（真机/反汇编核实）
+- `vk_icdNegotiateLoaderICDInterfaceVersion` 硬编码返回 `3`。
+- `vkCreateDevice` 内的校验器（偏移 `0x341148`）后有两处失败 `cbnz` 分支：`0x2c6fec`（机器码 `0x350006c0`）和 `0x2c7114`（`0x35fffd80`）。`ensure_loaded()` 校验机器码匹配后进程内改为 NOP（`0xd503201f`），解锁 `vertexPipelineStoresAndAtomics`（实测硬件与毕昇均支持，GPU 原子写结果精确）。
+- `GDPA` 核心 Vulkan 1.3 命令是**非 KHR 名**（如 `vkCmdBeginRendering`、`vkQueueSubmit2`），带 KHR 后缀名反而 NULL，故用别名表映射。
+
+## 4. 各模拟层实现细节
+- **push_descriptor**：剥 `PUSH_DESCRIPTOR_BIT` 建真布局并跟踪；每次 push 从池分配真集合并把合并缓存后的全量 writes 写入后绑定到对应 set 槽位；未推送的 binding 保留缓存旧值，布局变更、被不兼容 bind 干扰或 CB 重置时清空。MC 26.4 运行中 push 调用为 0。
+- **divisor**：管线创建剥 `VkPipelineVertexInputDivisorStateCreateInfoEXT` 节点并记录规则；伴随 CB `expCb` 录 compute 展开 dispatch + 内存屏障。直接 draw 参数已知；间接 draw 由 compute shader 读间接缓冲 `instanceCount`（word+1）与 `firstInstance`（word+3）展开，带 `maxDstElem` 片界保护。draw 前替换顶点绑定、draw 后恢复原绑定；`vkQueueSubmit`/`2` 提交时把非空 `expCb` 插在原 CB 前。
+- **SNORM → FP16**：6 种 SNORM 原厂格式 `optimalFeatures=0x1d403`（支持采样与线性过滤，不支持 `COLOR_ATTACHMENT`/`BLEND`）。映射为同通道数 FP16（均支持颜色附件、混合、采样与线性过滤）；仅带 `COLOR_ATTACHMENT` usage 的 Image 被替换并记录句柄，普通 SNORM 贴图保持原生格式；格式查询、视图、RenderPass、管线颜色格式同步替换。SNORM 与 FP16 在 SPIR-V 中采样类型都是浮点 `sampler2D`，shader 解码无需修改。

@@ -1,0 +1,1290 @@
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <time.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <fcntl.h>
+#include <dlfcn.h>
+#include <vulkan/vulkan.h>
+#include "divisor_emul.h"
+#include "fmt_sub.h"
+
+static void log_msg(const char *s) { write(2, s, strlen(s)); }
+
+typedef PFN_vkGetInstanceProcAddr GipaFn;
+typedef PFN_vkGetDeviceProcAddr GdpaFn;
+static GipaFn real_gipa = NULL;
+static GdpaFn real_gdpa = NULL;
+static void *real_lib = NULL;
+static void *real_hmi = NULL;
+static uint64_t g_real_inst = 0;
+static VkDevice g_first_dev = NULL;
+static PFN_vkEndCommandBuffer g_real_ecb = NULL;
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Cached real device functions
+static PFN_vkCreateDescriptorSetLayout real_CreateDescriptorSetLayout;
+static PFN_vkDestroyDescriptorSetLayout real_DestroyDescriptorSetLayout;
+static PFN_vkCreatePipelineLayout real_CreatePipelineLayout;
+static PFN_vkDestroyPipelineLayout real_DestroyPipelineLayout;
+static PFN_vkCreateDescriptorPool real_CreateDescriptorPool;
+static PFN_vkDestroyDescriptorPool real_DestroyDescriptorPool;
+static PFN_vkAllocateDescriptorSets real_AllocateDescriptorSets;
+static PFN_vkFreeDescriptorSets real_FreeDescriptorSets;
+static PFN_vkUpdateDescriptorSets real_UpdateDescriptorSets;
+static PFN_vkCmdBindDescriptorSets real_CmdBindDescriptorSets;
+static PFN_vkAllocateCommandBuffers real_AllocateCommandBuffers;
+static PFN_vkFreeCommandBuffers real_FreeCommandBuffers;
+static PFN_vkBeginCommandBuffer real_BeginCommandBuffer;
+static PFN_vkResetCommandBuffer real_ResetCommandBuffer;
+static PFN_vkResetCommandPool real_ResetCommandPool;
+static PFN_vkDestroyCommandPool real_DestroyCommandPool;
+static PFN_vkGetDescriptorSetLayoutSupport real_GetDescriptorSetLayoutSupport;
+static PFN_vkCreateImage real_CreateImage;
+static PFN_vkDestroyImage real_DestroyImage;
+static PFN_vkCreateImageView real_CreateImageView;
+static PFN_vkCreateRenderPass real_CreateRenderPass;
+static PFN_vkCreateRenderPass2 real_CreateRenderPass2;
+static PFN_vkCreateShaderModule real_CreateShaderModule;
+static PFN_vkDestroyShaderModule real_DestroyShaderModule;
+static PFN_vkCreateComputePipelines real_CreateComputePipelines;
+
+static PFN_vkVoidFunction dev_proc(VkDevice dev, const char *name) {
+    if (!real_gdpa) real_gdpa = (GdpaFn)dlsym(real_lib, "vkGetDeviceProcAddr");
+    return real_gdpa ? real_gdpa(dev, name) : NULL;
+}
+
+static void init_dev_funcs(VkDevice dev) {
+    if (real_gdpa) div_init(real_gdpa);
+    if (real_CreateDescriptorSetLayout || !dev) return;
+    real_CreateDescriptorSetLayout = (PFN_vkCreateDescriptorSetLayout)dev_proc(dev, "vkCreateDescriptorSetLayout");
+    real_DestroyDescriptorSetLayout = (PFN_vkDestroyDescriptorSetLayout)dev_proc(dev, "vkDestroyDescriptorSetLayout");
+    real_CreatePipelineLayout = (PFN_vkCreatePipelineLayout)dev_proc(dev, "vkCreatePipelineLayout");
+    real_DestroyPipelineLayout = (PFN_vkDestroyPipelineLayout)dev_proc(dev, "vkDestroyPipelineLayout");
+    real_CreateDescriptorPool = (PFN_vkCreateDescriptorPool)dev_proc(dev, "vkCreateDescriptorPool");
+    real_DestroyDescriptorPool = (PFN_vkDestroyDescriptorPool)dev_proc(dev, "vkDestroyDescriptorPool");
+    real_AllocateDescriptorSets = (PFN_vkAllocateDescriptorSets)dev_proc(dev, "vkAllocateDescriptorSets");
+    real_FreeDescriptorSets = (PFN_vkFreeDescriptorSets)dev_proc(dev, "vkFreeDescriptorSets");
+    real_UpdateDescriptorSets = (PFN_vkUpdateDescriptorSets)dev_proc(dev, "vkUpdateDescriptorSets");
+    real_CmdBindDescriptorSets = (PFN_vkCmdBindDescriptorSets)dev_proc(dev, "vkCmdBindDescriptorSets");
+    real_AllocateCommandBuffers = (PFN_vkAllocateCommandBuffers)dev_proc(dev, "vkAllocateCommandBuffers");
+    real_FreeCommandBuffers = (PFN_vkFreeCommandBuffers)dev_proc(dev, "vkFreeCommandBuffers");
+    real_BeginCommandBuffer = (PFN_vkBeginCommandBuffer)dev_proc(dev, "vkBeginCommandBuffer");
+    real_ResetCommandBuffer = (PFN_vkResetCommandBuffer)dev_proc(dev, "vkResetCommandBuffer");
+    real_ResetCommandPool = (PFN_vkResetCommandPool)dev_proc(dev, "vkResetCommandPool");
+    real_DestroyCommandPool = (PFN_vkDestroyCommandPool)dev_proc(dev, "vkDestroyCommandPool");
+    real_GetDescriptorSetLayoutSupport = (PFN_vkGetDescriptorSetLayoutSupport)dev_proc(dev, "vkGetDescriptorSetLayoutSupport");
+    real_CreateImage = (PFN_vkCreateImage)dev_proc(dev, "vkCreateImage");
+    real_DestroyImage = (PFN_vkDestroyImage)dev_proc(dev, "vkDestroyImage");
+    real_CreateImageView = (PFN_vkCreateImageView)dev_proc(dev, "vkCreateImageView");
+    real_CreateRenderPass = (PFN_vkCreateRenderPass)dev_proc(dev, "vkCreateRenderPass");
+    real_CreateRenderPass2 = (PFN_vkCreateRenderPass2)dev_proc(dev, "vkCreateRenderPass2");
+    real_CreateShaderModule = (PFN_vkCreateShaderModule)dev_proc(dev, "vkCreateShaderModule");
+    real_DestroyShaderModule = (PFN_vkDestroyShaderModule)dev_proc(dev, "vkDestroyShaderModule");
+    real_CreateComputePipelines = (PFN_vkCreateComputePipelines)dev_proc(dev, "vkCreateComputePipelines");
+}
+
+// --- Statistics (lock-free counters, 3s delta reporting) ---
+uint32_t g_m13_stats[24] = {0};
+static void inc_stat(int idx) { __sync_fetch_and_add(&g_m13_stats[idx], 1); }
+
+void m13_stat_tick(void) {
+    static struct timespec last = {0, 0};
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (last.tv_sec == 0) { last = now; return; }
+    long dt = now.tv_sec - last.tv_sec;
+    if (dt < 3) return;
+    last = now;
+    uint32_t v[16];
+    for (int i = 0; i < 16; i++) v[i] = __sync_lock_test_and_set(&g_m13_stats[i], 0);
+    time_t wt = time(NULL);
+    struct tm tmv;
+    localtime_r(&wt, &tmv);
+    char ts[16]; strftime(ts, sizeof(ts), "%H:%M:%S", &tmv);
+    char b[512];
+    int n = snprintf(b, sizeof(b),
+        "[m13-stat %s +%lds] push(calls=%u w=%u reemit=%u reset=%u err=%u) bindDS=%u draws(d=%u idx=%u ind=%u iind=%u) divExp(d=%u i=%u miss=%u) pipeErr=%u submit=%u fmtSubst=%u\n",
+        ts, dt, v[0], v[1], v[2], v[3], v[5], v[4], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+    write(2, b, n);
+}
+
+// --- Push descriptor incremental emulation state ---
+#define MAX_PUSH_SLOTS 16
+
+typedef struct CachedWrite {
+    VkWriteDescriptorSet w;
+    VkDescriptorBufferInfo *bi;
+    VkDescriptorImageInfo *ii;
+    VkBufferView *bv;
+    struct CachedWrite *next;
+} CachedWrite;
+
+typedef struct PushSlotCache {
+    bool valid;
+    VkDescriptorSetLayout layout;
+    CachedWrite *writes;
+} PushSlotCache;
+
+typedef struct AllocSetNode {
+    VkDescriptorPool pool;
+    VkDescriptorSet set;
+    struct AllocSetNode *next;
+} AllocSetNode;
+
+typedef struct CbState {
+    VkCommandBuffer cb;
+    VkDevice dev;
+    VkCommandPool pool;
+    AllocSetNode *sets;
+    PushSlotCache pc[2][MAX_PUSH_SLOTS]; // [bindPointIdx: 0 graphics/0, 1 compute/other][set]
+    VkPipelineLayout slotPl[2][MAX_PUSH_SLOTS];
+    struct CbState *next;
+} CbState;
+
+typedef struct PushPoolNode {
+    VkDescriptorPool pool;
+    struct PushPoolNode *next;
+} PushPoolNode;
+
+typedef struct LayoutRec {
+    VkDescriptorSetLayout layout;
+    bool isPush;
+    uint32_t bindingCount;
+    VkDescriptorSetLayoutBinding *binds;
+    struct LayoutRec *next;
+} LayoutRec;
+
+typedef struct PipeLayoutRec {
+    VkPipelineLayout pl;
+    uint32_t setCount;
+    VkDescriptorSetLayout *layouts;
+    uint32_t pcCount;
+    VkPushConstantRange pc[8];
+    struct PipeLayoutRec *next;
+} PipeLayoutRec;
+
+typedef struct DevState {
+    VkDevice dev;
+    PushPoolNode *pools;
+    struct DevState *next;
+} DevState;
+
+static CbState *g_cbs = NULL;
+static LayoutRec *g_layouts = NULL;
+static PipeLayoutRec *g_pls = NULL;
+static DevState *g_devs = NULL;
+
+static int bp_index(VkPipelineBindPoint bp) { return (bp == VK_PIPELINE_BIND_POINT_COMPUTE) ? 1 : 0; }
+
+static void cw_free_list(CachedWrite *w) {
+    while (w) {
+        CachedWrite *nx = w->next;
+        free(w->bi); free(w->ii); free(w->bv); free(w);
+        w = nx;
+    }
+}
+
+static void clear_push_cache_slot(CbState *cs, int bpi, int slot, bool countStat) {
+    PushSlotCache *pc = &cs->pc[bpi][slot];
+    if (pc->valid || pc->writes) {
+        cw_free_list(pc->writes);
+        pc->writes = NULL; pc->valid = false; pc->layout = NULL;
+        if (countStat) inc_stat(3);
+    }
+}
+
+static void reset_cb_push_all(CbState *cs) {
+    AllocSetNode *s = cs->sets;
+    while (s) {
+        AllocSetNode *nx = s->next;
+        if (real_FreeDescriptorSets && cs->dev && s->pool) real_FreeDescriptorSets(cs->dev, s->pool, 1, &s->set);
+        free(s); s = nx;
+    }
+    cs->sets = NULL;
+    for (int b = 0; b < 2; b++) {
+        for (int i = 0; i < MAX_PUSH_SLOTS; i++) {
+            clear_push_cache_slot(cs, b, i, false);
+            cs->slotPl[b][i] = VK_NULL_HANDLE;
+        }
+    }
+}
+
+static CbState *find_cb(VkCommandBuffer cb) {
+    for (CbState *p = g_cbs; p; p = p->next) if (p->cb == cb) return p;
+    return NULL;
+}
+
+static CbState *ensure_cb(VkCommandBuffer cb, VkDevice dev) {
+    CbState *p = find_cb(cb);
+    if (p) return p;
+    p = (CbState*)calloc(1, sizeof(CbState));
+    p->cb = cb; p->dev = dev;
+    p->next = g_cbs; g_cbs = p;
+    return p;
+}
+
+static PipeLayoutRec *find_pl(VkPipelineLayout pl) {
+    for (PipeLayoutRec *p = g_pls; p; p = p->next) if (p->pl == pl) return p;
+    return NULL;
+}
+
+static DevState *get_dev_state(VkDevice dev, bool create) {
+    for (DevState *d = g_devs; d; d = d->next) if (d->dev == dev) return d;
+    if (!create) return NULL;
+    DevState *d = (DevState*)calloc(1, sizeof(DevState));
+    d->dev = dev;
+    d->next = g_devs; g_devs = d;
+    return d;
+}
+
+static VkDescriptorPool create_push_pool(VkDevice dev) {
+    VkDescriptorPoolSize sizes[] = {
+        { VK_DESCRIPTOR_TYPE_SAMPLER, 2048 },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192 },
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4096 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 2048 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 2048 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8192 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1024 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1024 },
+        { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 512 },
+    };
+    VkDescriptorPoolCreateInfo pci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    pci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    pci.maxSets = 2048;
+    pci.poolSizeCount = sizeof(sizes)/sizeof(sizes[0]);
+    pci.pPoolSizes = sizes;
+    VkDescriptorPool pool = NULL;
+    if (real_CreateDescriptorPool(dev, &pci, NULL, &pool) != VK_SUCCESS) return NULL;
+    DevState *ds = get_dev_state(dev, true);
+    PushPoolNode *pn = (PushPoolNode*)calloc(1, sizeof(PushPoolNode));
+    pn->pool = pool; pn->next = ds->pools; ds->pools = pn;
+    return pool;
+}
+
+static VkDescriptorPool alloc_push_set(VkDevice dev, VkDescriptorSetLayout dsl, VkDescriptorSet *outSet) {
+    DevState *ds = get_dev_state(dev, true);
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    ai.descriptorSetCount = 1; ai.pSetLayouts = &dsl;
+    for (PushPoolNode *pn = ds->pools; pn; pn = pn->next) {
+        ai.descriptorPool = pn->pool;
+        if (real_AllocateDescriptorSets(dev, &ai, outSet) == VK_SUCCESS) return pn->pool;
+    }
+    VkDescriptorPool pool = create_push_pool(dev);
+    if (!pool) return NULL;
+    ai.descriptorPool = pool;
+    if (real_AllocateDescriptorSets(dev, &ai, outSet) != VK_SUCCESS) return NULL;
+    return pool;
+}
+
+static CachedWrite *cw_make_copy(const VkWriteDescriptorSet *src) {
+    CachedWrite *c = (CachedWrite*)calloc(1, sizeof(CachedWrite));
+    c->w = *src;
+    c->w.dstSet = VK_NULL_HANDLE;
+    c->w.pNext = NULL; // MC push writes have NULL pNext
+    c->w.pBufferInfo = NULL; c->w.pImageInfo = NULL; c->w.pTexelBufferView = NULL;
+    uint32_t n = src->descriptorCount ? src->descriptorCount : 1;
+    if (src->pBufferInfo) {
+        c->bi = (VkDescriptorBufferInfo*)malloc(sizeof(VkDescriptorBufferInfo) * n);
+        memcpy(c->bi, src->pBufferInfo, sizeof(VkDescriptorBufferInfo) * n);
+        c->w.pBufferInfo = c->bi;
+    }
+    if (src->pImageInfo) {
+        c->ii = (VkDescriptorImageInfo*)malloc(sizeof(VkDescriptorImageInfo) * n);
+        memcpy(c->ii, src->pImageInfo, sizeof(VkDescriptorImageInfo) * n);
+        c->w.pImageInfo = c->ii;
+    }
+    if (src->pTexelBufferView) {
+        c->bv = (VkBufferView*)malloc(sizeof(VkBufferView) * n);
+        memcpy(c->bv, src->pTexelBufferView, sizeof(VkBufferView) * n);
+        c->w.pTexelBufferView = c->bv;
+    }
+    return c;
+}
+
+// --- Forward decls ---
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetInstanceProcAddr(VkInstance inst, const char *name);
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetDeviceProcAddr(VkDevice dev, const char *name);
+
+static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDescriptorSetLayout(VkDevice dev, const VkDescriptorSetLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorSetLayout *out) {
+    init_dev_funcs(dev);
+    VkDescriptorSetLayoutCreateInfo local = *ci;
+    bool isPush = (ci->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) != 0;
+    local.flags = ci->flags & ~(VkDescriptorSetLayoutCreateFlags)VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    VkResult r = real_CreateDescriptorSetLayout(dev, &local, a, out);
+    if (r == VK_SUCCESS && out && *out && isPush) {
+        pthread_mutex_lock(&g_lock);
+        LayoutRec *rec = (LayoutRec*)calloc(1, sizeof(LayoutRec));
+        rec->layout = *out; rec->isPush = true;
+        rec->bindingCount = ci->bindingCount;
+        if (ci->bindingCount && ci->pBindings) {
+            rec->binds = (VkDescriptorSetLayoutBinding*)calloc(ci->bindingCount, sizeof(VkDescriptorSetLayoutBinding));
+            memcpy(rec->binds, ci->pBindings, sizeof(VkDescriptorSetLayoutBinding) * ci->bindingCount);
+        }
+        rec->next = g_layouts; g_layouts = rec;
+        pthread_mutex_unlock(&g_lock);
+    }
+    return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_DestroyDescriptorSetLayout(VkDevice dev, VkDescriptorSetLayout layout, const VkAllocationCallbacks *a) {
+    pthread_mutex_lock(&g_lock);
+    LayoutRec **pp = &g_layouts;
+    while (*pp) {
+        if ((*pp)->layout == layout) { LayoutRec *tmp = *pp; *pp = tmp->next; free(tmp->binds); free(tmp); break; }
+        pp = &(*pp)->next;
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (real_DestroyDescriptorSetLayout) real_DestroyDescriptorSetLayout(dev, layout, a);
+}
+
+static void VKAPI_CALL m13_GetDescriptorSetLayoutSupport(VkDevice dev, const VkDescriptorSetLayoutCreateInfo *ci, VkDescriptorSetLayoutSupport *sup) {
+    init_dev_funcs(dev);
+    if (!real_GetDescriptorSetLayoutSupport) return;
+    VkDescriptorSetLayoutCreateInfo local = *ci;
+    bool isPush = (ci->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) != 0;
+    local.flags = ci->flags & ~(VkDescriptorSetLayoutCreateFlags)VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    real_GetDescriptorSetLayoutSupport(dev, &local, sup);
+    if (isPush) sup->supported = VK_TRUE;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL m13_CreatePipelineLayout(VkDevice dev, const VkPipelineLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineLayout *out) {
+    init_dev_funcs(dev);
+    VkResult r = real_CreatePipelineLayout(dev, ci, a, out);
+    if (r == VK_SUCCESS && out && *out) {
+        pthread_mutex_lock(&g_lock);
+        PipeLayoutRec *pr = (PipeLayoutRec*)calloc(1, sizeof(PipeLayoutRec));
+        pr->pl = *out; pr->setCount = ci->setLayoutCount;
+        pr->layouts = (VkDescriptorSetLayout*)calloc(pr->setCount + 1, sizeof(VkDescriptorSetLayout));
+        for (uint32_t i = 0; i < pr->setCount; i++) pr->layouts[i] = ci->pSetLayouts[i];
+        pr->pcCount = ci->pushConstantRangeCount < 8 ? ci->pushConstantRangeCount : 8;
+        if (pr->pcCount && ci->pPushConstantRanges) memcpy(pr->pc, ci->pPushConstantRanges, sizeof(VkPushConstantRange) * pr->pcCount);
+        pr->next = g_pls; g_pls = pr;
+        pthread_mutex_unlock(&g_lock);
+    }
+    return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_DestroyPipelineLayout(VkDevice dev, VkPipelineLayout pl, const VkAllocationCallbacks *a) {
+    pthread_mutex_lock(&g_lock);
+    PipeLayoutRec **pp = &g_pls;
+    while (*pp) {
+        if ((*pp)->pl == pl) { PipeLayoutRec *tmp = *pp; *pp = tmp->next; free(tmp->layouts); free(tmp); break; }
+        pp = &(*pp)->next;
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (real_DestroyPipelineLayout) real_DestroyPipelineLayout(dev, pl, a);
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_CmdPushDescriptorSetKHR(VkCommandBuffer cb, VkPipelineBindPoint bindPoint,
+                                                              VkPipelineLayout pl, uint32_t set,
+                                                              uint32_t writeCount, const VkWriteDescriptorSet *pWrites) {
+    init_dev_funcs(g_first_dev);
+    int bpi = bp_index(bindPoint);
+
+    pthread_mutex_lock(&g_lock);
+    CbState *cs = find_cb(cb);
+    PipeLayoutRec *pr = find_pl(pl);
+    if (!cs || !pr || set >= pr->setCount || set >= MAX_PUSH_SLOTS || !cs->dev || !cs->dev) {
+        // try fallback device
+        if (cs && !cs->dev && g_first_dev) cs->dev = g_first_dev;
+    }
+    if (!cs || !pr || set >= pr->setCount || set >= MAX_PUSH_SLOTS || !cs->dev) {
+        pthread_mutex_unlock(&g_lock);
+        inc_stat(5); m13_stat_tick();
+        log_msg("[m13] push missing tracking info\n");
+        return;
+    }
+    VkDevice dev = cs->dev;
+    VkDescriptorSetLayout dsl = pr->layouts[set];
+    if (!dsl) { pthread_mutex_unlock(&g_lock); inc_stat(5); m13_stat_tick(); return; }
+
+    // Layout change at this set -> poison previous push contents at this set
+    PushSlotCache *pc = &cs->pc[bpi][set];
+    if (pc->valid && pc->layout != dsl) {
+        clear_push_cache_slot(cs, bpi, set, true);
+    }
+
+    // Merge incoming writes into incremental cache (keyed by dstBinding & dstArrayElement)
+    for (uint32_t i = 0; i < writeCount; i++) {
+        const VkWriteDescriptorSet *src = &pWrites[i];
+        if (src->pNext != NULL) continue; // rare extension write: don't cache stale pNext
+        CachedWrite **pp = &pc->writes;
+        CachedWrite *found = NULL;
+        while (*pp) {
+            if ((*pp)->w.dstBinding == src->dstBinding && (*pp)->w.dstArrayElement == src->dstArrayElement) {
+                found = *pp; *pp = found->next; found->next = NULL; cw_free_list(found); break;
+            }
+            pp = &(*pp)->next;
+        }
+        CachedWrite *nc = cw_make_copy(src);
+        // append at end
+        CachedWrite **tail = &pc->writes;
+        while (*tail) tail = &(*tail)->next;
+        *tail = nc;
+    }
+    pc->valid = true;
+    pc->layout = dsl;
+    cs->slotPl[bpi][set] = pl;
+
+    // Count total writes to emit from merged cache
+    uint32_t totalW = 0;
+    for (CachedWrite *w = pc->writes; w; w = w->next) totalW++;
+
+    VkDescriptorSet realSet = NULL;
+    VkDescriptorPool pool = alloc_push_set(dev, dsl, &realSet);
+    if (!pool || !realSet || totalW == 0) {
+        pthread_mutex_unlock(&g_lock);
+        inc_stat(5); m13_stat_tick();
+        log_msg("[m13] push pool alloc failed or 0 writes\n");
+        return;
+    }
+    AllocSetNode *an = (AllocSetNode*)malloc(sizeof(AllocSetNode));
+    an->pool = pool; an->set = realSet; an->next = cs->sets; cs->sets = an;
+
+    // Build emit array (deep-copied structs still point to cache bi/ii/bv which remain valid until next push/reset;
+    // vkUpdateDescriptorSets reads them synchronously before we return!)
+    uint32_t capW = totalW + writeCount;
+    VkWriteDescriptorSet *emit = (VkWriteDescriptorSet*)malloc(sizeof(VkWriteDescriptorSet) * capW);
+    uint32_t k = 0;
+    for (CachedWrite *w = pc->writes; w && k < totalW; w = w->next) {
+        emit[k] = w->w;
+        emit[k].dstSet = realSet;
+        k++;
+    }
+    for (uint32_t i = 0; i < writeCount; i++) {
+        if (pWrites[i].pNext != NULL) {
+            emit[k] = pWrites[i]; emit[k].dstSet = realSet; k++;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    inc_stat(0);
+    __sync_fetch_and_add(&g_m13_stats[1], writeCount);
+    if (totalW > writeCount) __sync_fetch_and_add(&g_m13_stats[2], totalW - writeCount);
+    m13_stat_tick();
+
+    if (k > 0) real_UpdateDescriptorSets(dev, k, emit, 0, NULL);
+    free(emit);
+    real_CmdBindDescriptorSets(cb, bindPoint, pl, set, 1, &realSet, 0, NULL);
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bindPoint,
+                                                            VkPipelineLayout pl, uint32_t firstSet, uint32_t count,
+                                                            const VkDescriptorSet *pSets, uint32_t dynCount, const uint32_t *pDyn) {
+    init_dev_funcs(g_first_dev);
+    int bpi = bp_index(bindPoint);
+    inc_stat(4);
+    pthread_mutex_lock(&g_lock);
+    CbState *cs = find_cb(cb);
+    PipeLayoutRec *pr = find_pl(pl);
+    if (cs) {
+        for (uint32_t i = 0; i < count && (firstSet + i) < MAX_PUSH_SLOTS; i++) {
+            cs->slotPl[bpi][firstSet + i] = pl;
+        }
+        // Disturbance rule approximation: any cached push slot whose layout in this pipeline layout differs
+        // from the layout it was pushed with is disturbed (incompatible layout); slots directly bound also replaced.
+        for (uint32_t s = 0; s < MAX_PUSH_SLOTS; s++) {
+            PushSlotCache *pc = &cs->pc[bpi][s];
+            if (!pc->valid) continue;
+            VkDescriptorSetLayout newL = (pr && s < pr->setCount) ? pr->layouts[s] : NULL;
+            bool directlyBound = (s >= firstSet && s < firstSet + count);
+            if (directlyBound || newL != pc->layout) {
+                clear_push_cache_slot(cs, bpi, s, true);
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (real_CmdBindDescriptorSets) real_CmdBindDescriptorSets(cb, bindPoint, pl, firstSet, count, pSets, dynCount, pDyn);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL m13_AllocateCommandBuffers(VkDevice dev, const VkCommandBufferAllocateInfo *ai, VkCommandBuffer *cbs) {
+    init_dev_funcs(dev);
+    if (!g_first_dev) g_first_dev = dev;
+    VkResult r = real_AllocateCommandBuffers(dev, ai, cbs);
+    if (r == VK_SUCCESS) {
+        pthread_mutex_lock(&g_lock);
+        for (uint32_t i = 0; i < ai->commandBufferCount; i++) {
+            CbState *cs = ensure_cb(cbs[i], dev);
+            cs->pool = ai->commandPool;
+        }
+        pthread_mutex_unlock(&g_lock);
+        div_on_allocate_cbs(dev, cbs, ai->commandBufferCount);
+    }
+    return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_FreeCommandBuffers(VkDevice dev, VkCommandPool pool, uint32_t count, const VkCommandBuffer *cbs) {
+    div_on_free_cbs(dev, cbs, count);
+    pthread_mutex_lock(&g_lock);
+    for (uint32_t i = 0; i < count; i++) {
+        CbState **pp = &g_cbs;
+        while (*pp) {
+            if ((*pp)->cb == cbs[i]) { CbState *tmp = *pp; *pp = tmp->next; reset_cb_push_all(tmp); free(tmp); break; }
+            pp = &(*pp)->next;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (real_FreeCommandBuffers) real_FreeCommandBuffers(dev, pool, count, cbs);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL m13_BeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi) {
+    pthread_mutex_lock(&g_lock);
+    CbState *cs = find_cb(cb);
+    if (cs) reset_cb_push_all(cs);
+    pthread_mutex_unlock(&g_lock);
+    div_on_begin_cb(cb);
+    return real_BeginCommandBuffer ? real_BeginCommandBuffer(cb, bi) : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL m13_ResetCommandBuffer(VkCommandBuffer cb, VkCommandBufferResetFlags flags) {
+    pthread_mutex_lock(&g_lock);
+    CbState *cs = find_cb(cb);
+    if (cs) reset_cb_push_all(cs);
+    pthread_mutex_unlock(&g_lock);
+    div_on_begin_cb(cb);
+    return real_ResetCommandBuffer ? real_ResetCommandBuffer(cb, flags) : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL m13_EndCommandBuffer(VkCommandBuffer cb) {
+    div_on_end_cb(cb);
+    if (!g_real_ecb && g_first_dev) g_real_ecb = (PFN_vkEndCommandBuffer)dev_proc(g_first_dev, "vkEndCommandBuffer");
+    return g_real_ecb ? g_real_ecb(cb) : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL m13_ResetCommandPool(VkDevice dev, VkCommandPool pool, VkCommandPoolResetFlags flags) {
+    CbState *toClean[512]; int n = 0;
+    pthread_mutex_lock(&g_lock);
+    for (CbState *p = g_cbs; p; p = p->next) if (p->pool == pool) { reset_cb_push_all(p); }
+    pthread_mutex_unlock(&g_lock);
+    (void)toClean; (void)n;
+    return real_ResetCommandPool ? real_ResetCommandPool(dev, pool, flags) : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_DestroyCommandPool(VkDevice dev, VkCommandPool pool, const VkAllocationCallbacks *a) {
+    div_on_free_cbs(dev, NULL, 0);
+    pthread_mutex_lock(&g_lock);
+    CbState **pp = &g_cbs;
+    CbState *dead[256]; int nd = 0;
+    while (*pp) {
+        if ((*pp)->pool == pool) {
+            CbState *tmp = *pp; *pp = tmp->next;
+            if (nd < 256) dead[nd++] = tmp; else { reset_cb_push_all(tmp); free(tmp); }
+        } else pp = &(*pp)->next;
+    }
+    pthread_mutex_unlock(&g_lock);
+    for (int i = 0; i < nd; i++) { reset_cb_push_all(dead[i]); free(dead[i]); }
+    if (real_DestroyCommandPool) real_DestroyCommandPool(dev, pool, a);
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_DestroyDevice(VkDevice dev, const VkAllocationCallbacks *a) {
+    pthread_mutex_lock(&g_lock);
+    DevState **dp = &g_devs; DevState *ds = NULL;
+    while (*dp) { if ((*dp)->dev == dev) { ds = *dp; *dp = (*dp)->next; break; } else dp = &(*dp)->next; }
+    CbState **cp = &g_cbs;
+    while (*cp) { if ((*cp)->dev == dev) { CbState *t = *cp; *cp = t->next; reset_cb_push_all(t); free(t); } else cp = &(*cp)->next; }
+    pthread_mutex_unlock(&g_lock);
+    if (ds) {
+        for (PushPoolNode *pn = ds->pools; pn;) { PushPoolNode *nx = pn->next; if (real_DestroyDescriptorPool) real_DestroyDescriptorPool(dev, pn->pool, NULL); free(pn); pn = nx; }
+        free(ds);
+    }
+    PFN_vkDestroyDevice rd = (PFN_vkDestroyDevice)dev_proc(dev, "vkDestroyDevice");
+    if (rd) rd(dev, a);
+}
+
+// --- Transparent SNORM render-target -> FP16 substitution (Maleoon lacks SNORM COLOR_ATTACHMENT) ---
+VkFormat m13_subst_vk_format(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_R8_SNORM:
+        case VK_FORMAT_R16_SNORM: return VK_FORMAT_R16_SFLOAT;
+        case VK_FORMAT_R8G8_SNORM:
+        case VK_FORMAT_R16G16_SNORM: return VK_FORMAT_R16G16_SFLOAT;
+        case VK_FORMAT_R8G8B8A8_SNORM:
+        case VK_FORMAT_R16G16B16A16_SNORM: return VK_FORMAT_R16G16B16A16_SFLOAT;
+        default: return f;
+    }
+}
+
+typedef struct SubImageNode { VkImage img; struct SubImageNode *next; } SubImageNode;
+static SubImageNode *g_subImages = NULL;
+static pthread_mutex_t g_fmtLock = PTHREAD_MUTEX_INITIALIZER;
+
+static void add_sub_image(VkImage img) {
+    SubImageNode *n = (SubImageNode*)malloc(sizeof(SubImageNode));
+    n->img = img;
+    pthread_mutex_lock(&g_fmtLock);
+    n->next = g_subImages; g_subImages = n;
+    pthread_mutex_unlock(&g_fmtLock);
+}
+static bool is_sub_image(VkImage img) {
+    pthread_mutex_lock(&g_fmtLock);
+    bool found = false;
+    for (SubImageNode *n = g_subImages; n; n = n->next) if (n->img == img) { found = true; break; }
+    pthread_mutex_unlock(&g_fmtLock);
+    return found;
+}
+static void del_sub_image(VkImage img) {
+    pthread_mutex_lock(&g_fmtLock);
+    SubImageNode **pp = &g_subImages;
+    while (*pp) {
+        if ((*pp)->img == img) { SubImageNode *t = *pp; *pp = t->next; free(t); break; }
+        pp = &(*pp)->next;
+    }
+    pthread_mutex_unlock(&g_fmtLock);
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceFormatProperties(VkPhysicalDevice pd, VkFormat format, VkFormatProperties *pProps) {
+    PFN_vkGetPhysicalDeviceFormatProperties fn = (PFN_vkGetPhysicalDeviceFormatProperties)real_gipa((VkInstance)g_real_inst, "vkGetPhysicalDeviceFormatProperties");
+    fn(pd, m13_subst_vk_format(format), pProps);
+}
+static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice pd, VkFormat format, VkFormatProperties2 *p) {
+    PFN_vkGetPhysicalDeviceFormatProperties2 fn = (PFN_vkGetPhysicalDeviceFormatProperties2)real_gipa((VkInstance)g_real_inst, "vkGetPhysicalDeviceFormatProperties2");
+    if (fn) fn(pd, m13_subst_vk_format(format), p);
+    else m13_GetPhysicalDeviceFormatProperties(pd, format, &p->formatProperties);
+}
+static VKAPI_ATTR VkResult VKAPI_CALL m13_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice pd, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties *pOut) {
+    PFN_vkGetPhysicalDeviceImageFormatProperties fn = (PFN_vkGetPhysicalDeviceImageFormatProperties)real_gipa((VkInstance)g_real_inst, "vkGetPhysicalDeviceImageFormatProperties");
+    return fn(pd, m13_subst_vk_format(format), type, tiling, usage, flags, pOut);
+}
+static VKAPI_ATTR VkResult VKAPI_CALL m13_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice pd, const VkPhysicalDeviceImageFormatInfo2 *pIn, VkImageFormatProperties2 *pOut) {
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 fn = (PFN_vkGetPhysicalDeviceImageFormatProperties2)real_gipa((VkInstance)g_real_inst, "vkGetPhysicalDeviceImageFormatProperties2");
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    VkPhysicalDeviceImageFormatInfo2 localIn = *pIn;
+    localIn.format = m13_subst_vk_format(pIn->format);
+    VkImageFormatProperties2 localOut = *pOut;
+    void *savedNext = pOut->pNext;
+    localOut.pNext = savedNext;
+    VkResult r = fn(pd, &localIn, &localOut);
+    *pOut = localOut;
+    pOut->pNext = savedNext;
+    return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateImage(VkDevice dev, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *out) {
+    init_dev_funcs(dev);
+    VkFormat sf = m13_subst_vk_format(ci->format);
+    bool sub = (sf != ci->format) && (ci->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
+    if (!sub && !ci->pNext) return real_CreateImage(dev, ci, a, out);
+
+    VkImageCreateInfo local = *ci;
+    local.format = sub ? sf : ci->format;
+
+    // Copy pNext chain for VkImageFormatListCreateInfo view formats
+    struct SmallChain { VkImageFormatListCreateInfo c; VkFormat fmts[32]; } ch[8];
+    memset(ch, 0, sizeof(ch));
+    int ns = 0; VkBaseInStructure *prevIn = NULL;
+    bool chainCopied = false;
+    for (const VkBaseInStructure *b = (const VkBaseInStructure*)ci->pNext; b && ns < 8; b = (const VkBaseInStructure*)b->pNext) {
+        if (b->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+            const VkImageFormatListCreateInfo *fli = (const VkImageFormatListCreateInfo*)b;
+            ch[ns].c = *fli;
+            if (fli->pViewFormats && fli->viewFormatCount <= 32) {
+                for (uint32_t f = 0; f < fli->viewFormatCount; f++) ch[ns].fmts[f] = m13_subst_vk_format(fli->pViewFormats[f]);
+                ch[ns].c.pViewFormats = ch[ns].fmts;
+            }
+            if (prevIn) prevIn->pNext = (const void*)&ch[ns].c; else local.pNext = &ch[ns].c;
+            prevIn = (VkBaseInStructure*)&ch[ns].c;
+            ns++; chainCopied = true;
+        } else {
+            if (prevIn) prevIn->pNext = (const void*)b; else local.pNext = (void*)b;
+            prevIn = (VkBaseInStructure*)b;
+        }
+    }
+    if (prevIn) prevIn->pNext = NULL;
+    (void)chainCopied;
+
+    VkResult r = real_CreateImage(dev, &local, a, out);
+    if (r == VK_SUCCESS && out && *out && sub) {
+        add_sub_image(*out);
+        __sync_fetch_and_add(&g_m13_stats[15], 1);
+    }
+    return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_DestroyImage(VkDevice dev, VkImage image, const VkAllocationCallbacks *a) {
+    if (image) del_sub_image(image);
+    if (real_DestroyImage) real_DestroyImage(dev, image, a);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateImageView(VkDevice dev, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *out) {
+    init_dev_funcs(dev);
+    VkImageViewCreateInfo local = *ci;
+    if (is_sub_image(ci->image)) local.format = m13_subst_vk_format(ci->format);
+    return real_CreateImageView(dev, &local, a, out);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateRenderPass(VkDevice dev, const VkRenderPassCreateInfo *ci, const VkAllocationCallbacks *a, VkRenderPass *out) {
+    init_dev_funcs(dev);
+    bool need = false;
+    for (uint32_t i = 0; i < ci->attachmentCount; i++) if (m13_subst_vk_format(ci->pAttachments[i].format) != ci->pAttachments[i].format) { need = true; break; }
+    if (!need) return real_CreateRenderPass(dev, ci, a, out);
+    VkRenderPassCreateInfo local = *ci;
+    VkAttachmentDescription *att = (VkAttachmentDescription*)malloc(sizeof(VkAttachmentDescription) * (ci->attachmentCount + 1));
+    memcpy(att, ci->pAttachments, sizeof(VkAttachmentDescription) * ci->attachmentCount);
+    for (uint32_t i = 0; i < ci->attachmentCount; i++) att[i].format = m13_subst_vk_format(att[i].format);
+    local.pAttachments = att;
+    VkResult r = real_CreateRenderPass(dev, &local, a, out);
+    free(att);
+    return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateRenderPass2(VkDevice dev, const VkRenderPassCreateInfo2 *ci, const VkAllocationCallbacks *a, VkRenderPass *out) {
+    init_dev_funcs(dev);
+    bool need = false;
+    for (uint32_t i = 0; i < ci->attachmentCount; i++) if (m13_subst_vk_format(ci->pAttachments[i].format) != ci->pAttachments[i].format) { need = true; break; }
+    if (!need) {
+        PFN_vkCreateRenderPass2 f2 = real_CreateRenderPass2 ? real_CreateRenderPass2 : (PFN_vkCreateRenderPass2)dev_proc(dev, "vkCreateRenderPass2KHR");
+        return f2(dev, ci, a, out);
+    }
+    VkRenderPassCreateInfo2 local = *ci;
+    VkAttachmentDescription2 *att = (VkAttachmentDescription2*)malloc(sizeof(VkAttachmentDescription2) * (ci->attachmentCount + 1));
+    memcpy(att, ci->pAttachments, sizeof(VkAttachmentDescription2) * ci->attachmentCount);
+    for (uint32_t i = 0; i < ci->attachmentCount; i++) att[i].format = m13_subst_vk_format(att[i].format);
+    local.pAttachments = att;
+    PFN_vkCreateRenderPass2 f2 = real_CreateRenderPass2 ? real_CreateRenderPass2 : (PFN_vkCreateRenderPass2)dev_proc(dev, "vkCreateRenderPass2KHR");
+    VkResult r = f2(dev, &local, a, out);
+    free(att);
+    return r;
+}
+
+// --- Properties / features / extensions ---
+static bool is_unlocked_ext(const char *n) {
+    return strcmp(n, "VK_KHR_dynamic_rendering") == 0 ||
+           strcmp(n, "VK_KHR_copy_commands2") == 0 ||
+           strcmp(n, "VK_KHR_maintenance4") == 0 ||
+           strcmp(n, "VK_KHR_push_descriptor") == 0 ||
+           strcmp(n, "VK_EXT_vertex_attribute_divisor") == 0;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL m13_EnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char *layer, uint32_t *pCount, VkExtensionProperties *pProps) {
+    PFN_vkEnumerateDeviceExtensionProperties fn = (PFN_vkEnumerateDeviceExtensionProperties)real_gipa((VkInstance)g_real_inst, "vkEnumerateDeviceExtensionProperties");
+    if (layer) return fn(pd, layer, pCount, pProps);
+    uint32_t realCount = 0;
+    fn(pd, NULL, &realCount, NULL);
+    VkExtensionProperties *buf = (VkExtensionProperties*)calloc(realCount + 8, sizeof(VkExtensionProperties));
+    fn(pd, NULL, &realCount, buf);
+    uint32_t total = realCount;
+    const char *extras[] = { "VK_KHR_dynamic_rendering", "VK_KHR_copy_commands2", "VK_KHR_maintenance4", "VK_KHR_push_descriptor", "VK_EXT_vertex_attribute_divisor" };
+    for (int e = 0; e < 5; e++) {
+        bool found = false;
+        for (uint32_t i = 0; i < realCount; i++) if (!strcmp(buf[i].extensionName, extras[e])) { found = true; break; }
+        if (!found) {
+            strncpy(buf[total].extensionName, extras[e], VK_MAX_EXTENSION_NAME_SIZE - 1);
+            buf[total].specVersion = !strcmp(extras[e], "VK_KHR_push_descriptor") ? 2 : (!strcmp(extras[e], "VK_EXT_vertex_attribute_divisor") ? 3 : 1);
+            total++;
+        }
+    }
+    VkResult r = VK_SUCCESS;
+    if (!pProps) *pCount = total;
+    else {
+        uint32_t n = *pCount < total ? *pCount : total;
+        memcpy(pProps, buf, n * sizeof(VkExtensionProperties));
+        *pCount = n;
+        if (n < total) r = VK_INCOMPLETE;
+    }
+    free(buf);
+    return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceProperties(VkPhysicalDevice pd, VkPhysicalDeviceProperties *p) {
+    PFN_vkGetPhysicalDeviceProperties fn = (PFN_vkGetPhysicalDeviceProperties)real_gipa((VkInstance)g_real_inst, "vkGetPhysicalDeviceProperties");
+    fn(pd, p);
+    p->apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 0);
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceProperties2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p) {
+    PFN_vkGetPhysicalDeviceProperties2 fn = (PFN_vkGetPhysicalDeviceProperties2)real_gipa((VkInstance)g_real_inst, "vkGetPhysicalDeviceProperties2");
+    if (fn) fn(pd, p);
+    else m13_GetPhysicalDeviceProperties(pd, &p->properties);
+    if (p->properties.apiVersion < VK_MAKE_API_VERSION(0, 1, 3, 0)) p->properties.apiVersion = VK_MAKE_API_VERSION(0, 1, 3, 0);
+    for (VkBaseOutStructure *b = (VkBaseOutStructure*)p->pNext; b; b = b->pNext) {
+        if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR) {
+            ((VkPhysicalDevicePushDescriptorPropertiesKHR*)b)->maxPushDescriptors = 64;
+        } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT) {
+            ((VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT*)b)->maxVertexAttribDivisor = 128;
+        }
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceFeatures(VkPhysicalDevice pd, VkPhysicalDeviceFeatures *pF) {
+    PFN_vkGetPhysicalDeviceFeatures fn = (PFN_vkGetPhysicalDeviceFeatures)real_gipa((VkInstance)g_real_inst, "vkGetPhysicalDeviceFeatures");
+    fn(pd, pF);
+    pF->vertexPipelineStoresAndAtomics = VK_TRUE;
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2 *pF) {
+    PFN_vkGetPhysicalDeviceFeatures2 fn = (PFN_vkGetPhysicalDeviceFeatures2)real_gipa((VkInstance)g_real_inst, "vkGetPhysicalDeviceFeatures2");
+    fn(pd, pF);
+    pF->features.vertexPipelineStoresAndAtomics = VK_TRUE;
+    for (VkBaseOutStructure *b = (VkBaseOutStructure*)pF->pNext; b; b = b->pNext) {
+        if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+            VkPhysicalDeviceVulkan13Features *f = (VkPhysicalDeviceVulkan13Features*)b;
+            f->dynamicRendering = VK_TRUE; f->maintenance4 = VK_TRUE;
+        } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR) {
+            ((VkPhysicalDeviceDynamicRenderingFeaturesKHR*)b)->dynamicRendering = VK_TRUE;
+        } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR) {
+            ((VkPhysicalDeviceMaintenance4FeaturesKHR*)b)->maintenance4 = VK_TRUE;
+        } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT) {
+            VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT *df = (VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT*)b;
+            df->vertexAttributeInstanceRateDivisor = VK_TRUE; df->vertexAttributeInstanceRateZeroDivisor = VK_FALSE;
+        } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
+            ((VkPhysicalDeviceVulkan11Features*)b)->protectedMemory = VK_FALSE;
+        }
+    }
+}
+
+// --- Shader module SPIR-V tracking & compute pipeline failure capture ---
+typedef struct ModRec {
+    VkShaderModule mod;
+    uint32_t *code;
+    size_t bytes;
+    struct ModRec *next;
+} ModRec;
+static ModRec *g_mods = NULL;
+static pthread_mutex_t g_modLock = PTHREAD_MUTEX_INITIALIZER;
+
+static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateShaderModule(VkDevice dev, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *out) {
+    init_dev_funcs(dev);
+    VkResult r = real_CreateShaderModule(dev, ci, a, out);
+    if (r == VK_SUCCESS && out && *out && ci && ci->pCode && ci->codeSize > 0) {
+        ModRec *m = (ModRec*)calloc(1, sizeof(ModRec));
+        m->mod = *out; m->bytes = ci->codeSize;
+        m->code = (uint32_t*)malloc(ci->codeSize);
+        memcpy(m->code, ci->pCode, ci->codeSize);
+        pthread_mutex_lock(&g_modLock);
+        m->next = g_mods; g_mods = m;
+        pthread_mutex_unlock(&g_modLock);
+    }
+    return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_DestroyShaderModule(VkDevice dev, VkShaderModule mod, const VkAllocationCallbacks *a) {
+    pthread_mutex_lock(&g_modLock);
+    ModRec **pp = &g_mods;
+    while (*pp) {
+        if ((*pp)->mod == mod) { ModRec *t = *pp; *pp = t->next; free(t->code); free(t); break; }
+        pp = &(*pp)->next;
+    }
+    pthread_mutex_unlock(&g_modLock);
+    if (real_DestroyShaderModule) real_DestroyShaderModule(dev, mod, a);
+}
+
+static void dump_failed_compute(VkDevice dev, const VkComputePipelineCreateInfo *ci, VkResult r) {
+    int seq = __sync_add_and_fetch(&g_m13_stats[16], 1);
+    char base[256];
+    snprintf(base, sizeof(base), "/sdcard/FCL/m13_dump_%d", seq);
+    char spvPath[300], txtPath[300], specPath[300];
+    snprintf(spvPath, sizeof(spvPath), "%s.spv", base);
+    int fd = open(spvPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) {
+        snprintf(base, sizeof(base), "/sdcard/m13_dump_%d", seq);
+        snprintf(spvPath, sizeof(spvPath), "%s.spv", base);
+        fd = open(spvPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    }
+
+    uint32_t *code = NULL; size_t bytes = 0;
+    pthread_mutex_lock(&g_modLock);
+    for (ModRec *m = g_mods; m; m = m->next) if (m->mod == ci->stage.module) { code = m->code; bytes = m->bytes; break; }
+    pthread_mutex_unlock(&g_modLock);
+
+    if (fd >= 0 && code) { ssize_t w = write(fd, code, bytes); (void)w; }
+    if (fd >= 0) close(fd);
+
+    snprintf(txtPath, sizeof(txtPath), "%s.txt", base);
+    snprintf(specPath, sizeof(specPath), "%s.spec", base);
+    int tf = open(txtPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (tf < 0 && strstr(base, "/sdcard/FCL/") != NULL) {
+        // txt alongside wherever spv went (base already updated if fallback used)
+        snprintf(txtPath, sizeof(txtPath), "%s.txt", base);
+        tf = open(txtPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    }
+
+    char entry[128] = "unknown";
+    uint32_t caps[128]; int nCap = 0;
+    uint32_t imgFmts[64]; int nIF = 0;
+    uint32_t imgDims[16]; int nID = 0;
+    uint32_t intWidths[16]; int nIW = 0;
+    uint32_t fltWidths[16]; int nFW = 0;
+
+    if (code && bytes >= 20) {
+        uint32_t nW = bytes / 4;
+        for (uint32_t i = 5; i < nW;) {
+            uint32_t h = code[i];
+            uint32_t wc = h >> 16, op = h & 0xffffu;
+            if (wc == 0 || i + wc > nW) break;
+            if (op == 15 && wc >= 4) { // OpEntryPoint
+                const char *s = (const char*)&code[i + 3];
+                strncpy(entry, s, sizeof(entry) - 1); entry[sizeof(entry) - 1] = 0;
+            } else if (op == 17 && wc >= 2) { // OpCapability
+                uint32_t v = code[i + 1]; bool dup = false;
+                for (int k=0;k<nCap;k++) if (caps[k]==v) dup=true;
+                if (!dup && nCap < 128) caps[nCap++] = v;
+            } else if (op == 25 && wc >= 9) { // OpTypeImage
+                uint32_t fmt = code[i + 8];
+                bool dup = false;
+                for (int k=0;k<nIF;k++) if (imgFmts[k]==fmt) dup=true;
+                if (!dup && nIF < 64) imgFmts[nIF++] = fmt;
+                uint32_t dm = code[i + 3]; bool d2 = false;
+                for (int k=0;k<nID;k++) if (imgDims[k]==dm) d2=true;
+                if (!d2 && nID < 16) imgDims[nID++] = dm;
+            } else if (op == 21 && wc >= 3) { // OpTypeInt
+                uint32_t bw = code[i + 2]; bool dup = false;
+                for (int k=0;k<nIW;k++) if (intWidths[k]==bw) dup=true;
+                if (!dup && nIW < 16) intWidths[nIW++] = bw;
+            } else if (op == 22 && wc >= 2) { // OpTypeFloat
+                uint32_t bw = code[i + 2]; bool dup = false;
+                for (int k=0;k<nFW;k++) if (fltWidths[k]==bw) dup=true;
+                if (!dup && nFW < 16) fltWidths[nFW++] = bw;
+            }
+            i += wc;
+        }
+    }
+
+    if (tf >= 0) {
+        char buf[2048];
+        #define APPEND(...) do { int n = snprintf(buf, sizeof(buf), __VA_ARGS__); write(tf, buf, n); } while (0)
+        APPEND("result=%d\nflags=0x%x\nstage=0x%x\nrequestedEntry=%s\nspvEntry=%s\nbytes=%zu\n", r, ci->flags, ci->stage.stage, ci->stage.pName ? ci->stage.pName : "?", entry, bytes);
+        APPEND("capabilities(%d):", nCap);
+        for (int k=0;k<nCap;k++) APPEND(" %u", caps[k]);
+        APPEND("\nimageFormats(%d):", nIF);
+        for (int k=0;k<nIF;k++) APPEND(" %u", imgFmts[k]);
+        APPEND("\nimageDims:"); for (int k=0;k<nID;k++) APPEND(" %u", imgDims[k]);
+        APPEND("\nintBitWidths:"); for (int k=0;k<nIW;k++) APPEND(" %u", intWidths[k]);
+        APPEND("\nfloatBitWidths:"); for (int k=0;k<nFW;k++) APPEND(" %u", fltWidths[k]);
+        APPEND("\n");
+        pthread_mutex_lock(&g_lock);
+        PipeLayoutRec *pr = find_pl(ci->layout);
+        if (pr) {
+            APPEND("pushConstants(%u):", pr->pcCount);
+            for (uint32_t p = 0; p < pr->pcCount; p++) APPEND(" [stage=0x%x off=%u size=%u]", pr->pc[p].stageFlags, pr->pc[p].offset, pr->pc[p].size);
+            APPEND("\nsets(%u):", pr->setCount);
+            for (uint32_t s = 0; s < pr->setCount; s++) {
+                LayoutRec *lr = NULL;
+                for (LayoutRec *L = g_layouts; L; L = L->next) if (L->layout == pr->layouts[s]) { lr = L; break; }
+                if (lr) {
+                    for (uint32_t b = 0; b < lr->bindingCount; b++) {
+                        APPEND("\n  set=%u binding=%u type=%d count=%u stageFlags=0x%x", s, lr->binds[b].binding, (int)lr->binds[b].descriptorType, lr->binds[b].descriptorCount, lr->binds[b].stageFlags);
+                    }
+                }
+            }
+        } else APPEND("\nlayout tracking not found\n");
+        pthread_mutex_unlock(&g_lock);
+        if (ci->stage.pSpecializationInfo) {
+            const VkSpecializationInfo *si = ci->stage.pSpecializationInfo;
+            APPEND("\nspecDataSize=%zu mapEntryCount=%u\n", (size_t)si->dataSize, si->mapEntryCount);
+            for (uint32_t m = 0; m < si->mapEntryCount && m < 256; m++) {
+                APPEND("  spec id=%u offset=%u size=%zu\n", si->pMapEntries[m].constantID, si->pMapEntries[m].offset, (size_t)si->pMapEntries[m].size);
+            }
+            if (si->pData && si->dataSize > 0) {
+                int sf = open(specPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                if (sf >= 0) { write(sf, si->pData, si->dataSize); close(sf); }
+            }
+        } else APPEND("\nspecDataSize=0 mapEntryCount=0\n");
+        close(tf);
+    }
+    char msg[400];
+    int n = snprintf(msg, sizeof(msg), "[m13-dump] compute pipeline failed r=%d dumped %s (bytes=%zu entry=%s)\n", r, spvPath, bytes, entry);
+    write(2, msg, n);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateComputePipelines(VkDevice dev, VkPipelineCache cache, uint32_t n, const VkComputePipelineCreateInfo *cis, const VkAllocationCallbacks *a, VkPipeline *out) {
+    init_dev_funcs(dev);
+    if (!cis || !n) return real_CreateComputePipelines(dev, cache, n, cis, a, out);
+    VkResult firstErr = VK_SUCCESS;
+    for (uint32_t i = 0; i < n; i++) {
+        VkPipeline one = VK_NULL_HANDLE;
+        VkResult r = real_CreateComputePipelines(dev, cache, 1, &cis[i], a, &one);
+        if (r == VK_SUCCESS) out[i] = one;
+        else {
+            out[i] = VK_NULL_HANDLE;
+            if (firstErr == VK_SUCCESS) firstErr = r;
+            dump_failed_compute(dev, &cis[i], r);
+        }
+    }
+    return firstErr;
+}
+
+struct ChainSlot { VkStructureType sType; void *pNext; uint64_t body[64]; };
+static size_t known_struct_size(VkStructureType st) {
+    switch (st) {
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: return sizeof(VkPhysicalDeviceVulkan11Features);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: return sizeof(VkPhysicalDeviceVulkan12Features);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: return sizeof(VkPhysicalDeviceVulkan13Features);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: return sizeof(VkPhysicalDeviceFeatures2);
+        case VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO: return sizeof(VkDeviceGroupDeviceCreateInfo);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR: return sizeof(VkPhysicalDeviceDynamicRenderingFeaturesKHR);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR: return sizeof(VkPhysicalDeviceMaintenance4FeaturesKHR);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR: return sizeof(VkPhysicalDeviceSynchronization2FeaturesKHR);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR: return sizeof(VkPhysicalDeviceShaderFloat16Int8FeaturesKHR);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES_KHR: return sizeof(VkPhysicalDevice16BitStorageFeaturesKHR);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR: return sizeof(VkPhysicalDevice8BitStorageFeaturesKHR);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES: return sizeof(VkPhysicalDeviceDescriptorIndexingFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: return sizeof(VkPhysicalDeviceTimelineSemaphoreFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES: return sizeof(VkPhysicalDeviceBufferDeviceAddressFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: return sizeof(VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT);
+        default: return 224;
+    }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out) {
+    VkDeviceCreateInfo local = *ci;
+    const char **exts = (const char**)malloc(sizeof(const char*) * (ci->enabledExtensionCount + 1));
+    uint32_t ec = 0;
+    bool wantDyn = false, wantM4 = false;
+    for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
+        const char *n = ci->ppEnabledExtensionNames[i];
+        if (!n) continue;
+        if (is_unlocked_ext(n)) {
+            if (!strcmp(n, "VK_KHR_dynamic_rendering")) wantDyn = true;
+            if (!strcmp(n, "VK_KHR_maintenance4")) wantM4 = true;
+            continue;
+        }
+        exts[ec++] = n;
+    }
+    local.enabledExtensionCount = ec;
+    local.ppEnabledExtensionNames = exts;
+
+    VkPhysicalDeviceFeatures localPf;
+    if (ci->pEnabledFeatures) {
+        localPf = *ci->pEnabledFeatures;
+        localPf.vertexPipelineStoresAndAtomics = VK_TRUE;
+        local.pEnabledFeatures = &localPf;
+    }
+
+    struct ChainSlot slots[64];
+    int ns = 0;
+    VkBaseOutStructure *prev = NULL;
+    bool hasDynStruct = false;
+    for (const VkBaseInStructure *cur = (const VkBaseInStructure*)ci->pNext; cur && ns < 64; cur = (const VkBaseInStructure*)cur->pNext) {
+        size_t sz = known_struct_size(cur->sType);
+        if (sz > sizeof(slots[0].body) + 16) sz = sizeof(slots[0].body) + 16;
+        memcpy(&slots[ns], cur, sz);
+        slots[ns].sType = cur->sType;
+        slots[ns].pNext = NULL;
+        if (prev) prev->pNext = (void*)&slots[ns];
+        else local.pNext = (void*)&slots[ns];
+        prev = (VkBaseOutStructure*)&slots[ns];
+        ns++;
+    }
+    for (int i = 0; i < ns; i++) {
+        if (slots[i].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+            ((VkPhysicalDeviceFeatures2*)&slots[i])->features.vertexPipelineStoresAndAtomics = VK_TRUE;
+        } else if (slots[i].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
+            ((VkPhysicalDeviceVulkan11Features*)&slots[i])->protectedMemory = VK_FALSE;
+        } else if (slots[i].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+            VkPhysicalDeviceVulkan13Features *f = (VkPhysicalDeviceVulkan13Features*)&slots[i];
+            if (wantDyn) f->dynamicRendering = VK_TRUE;
+            if (wantM4) f->maintenance4 = VK_TRUE;
+        } else if (slots[i].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR) {
+            ((VkPhysicalDeviceDynamicRenderingFeaturesKHR*)&slots[i])->dynamicRendering = VK_TRUE;
+            hasDynStruct = true;
+        } else if (slots[i].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR) {
+            ((VkPhysicalDeviceMaintenance4FeaturesKHR*)&slots[i])->maintenance4 = VK_TRUE;
+        }
+    }
+    VkPhysicalDeviceDynamicRenderingFeaturesKHR dynExtra = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR, NULL, VK_TRUE };
+    if (wantDyn && !hasDynStruct) {
+        if (prev) prev->pNext = (void*)&dynExtra;
+        else local.pNext = &dynExtra;
+    }
+
+    PFN_vkCreateDevice fn = (PFN_vkCreateDevice)real_gipa((VkInstance)g_real_inst, "vkCreateDevice");
+    VkResult r = fn(pd, &local, a, out);
+    free(exts);
+    if (r == VK_SUCCESS && out && *out) {
+        init_dev_funcs(*out);
+        if (!g_first_dev) g_first_dev = *out;
+        pthread_mutex_lock(&g_lock);
+        get_dev_state(*out, true);
+        pthread_mutex_unlock(&g_lock);
+    }
+    return r;
+}
+
+struct Alias { const char *from; const char *to; };
+static const struct Alias kAliases[] = {
+    { "vkCmdBeginRenderingKHR", "vkCmdBeginRendering" },
+    { "vkCmdEndRenderingKHR", "vkCmdEndRendering" },
+    { "vkCmdCopyBuffer2KHR", "vkCmdCopyBuffer2" },
+    { "vkCmdCopyImage2KHR", "vkCmdCopyImage2" },
+    { "vkCmdCopyBufferToImage2KHR", "vkCmdCopyBufferToImage2" },
+    { "vkCmdCopyImageToBuffer2KHR", "vkCmdCopyImageToBuffer2" },
+    { "vkCmdBlitImage2KHR", "vkCmdBlitImage2" },
+    { "vkCmdResolveImage2KHR", "vkCmdResolveImage2" },
+    { "vkGetDeviceBufferMemoryRequirementsKHR", "vkGetDeviceBufferMemoryRequirements" },
+    { "vkGetDeviceImageMemoryRequirementsKHR", "vkGetDeviceImageMemoryRequirements" },
+    { "vkGetDeviceImageSparseMemoryRequirementsKHR", "vkGetDeviceImageSparseMemoryRequirements" },
+    { NULL, NULL }
+};
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetDeviceProcAddr(VkDevice dev, const char *name) {
+    if (!name) return NULL;
+    if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)m13_GetDeviceProcAddr;
+    if (!strcmp(name, "vkCreateDescriptorSetLayout")) return (PFN_vkVoidFunction)m13_CreateDescriptorSetLayout;
+    if (!strcmp(name, "vkDestroyDescriptorSetLayout")) return (PFN_vkVoidFunction)m13_DestroyDescriptorSetLayout;
+    if (!strcmp(name, "vkGetDescriptorSetLayoutSupport") || !strcmp(name, "vkGetDescriptorSetLayoutSupportKHR")) return (PFN_vkVoidFunction)m13_GetDescriptorSetLayoutSupport;
+    if (!strcmp(name, "vkCreatePipelineLayout")) return (PFN_vkCreatePipelineLayout)m13_CreatePipelineLayout;
+    if (!strcmp(name, "vkDestroyPipelineLayout")) return (PFN_vkDestroyPipelineLayout)m13_DestroyPipelineLayout;
+    if (!strcmp(name, "vkCmdPushDescriptorSetKHR")) return (PFN_vkVoidFunction)m13_CmdPushDescriptorSetKHR;
+    if (!strcmp(name, "vkCmdBindDescriptorSets")) return (PFN_vkVoidFunction)m13_CmdBindDescriptorSets;
+    if (!strcmp(name, "vkAllocateCommandBuffers")) return (PFN_vkAllocateCommandBuffers)m13_AllocateCommandBuffers;
+    if (!strcmp(name, "vkFreeCommandBuffers")) return (PFN_vkFreeCommandBuffers)m13_FreeCommandBuffers;
+    if (!strcmp(name, "vkBeginCommandBuffer")) return (PFN_vkBeginCommandBuffer)m13_BeginCommandBuffer;
+    if (!strcmp(name, "vkResetCommandBuffer")) return (PFN_vkResetCommandBuffer)m13_ResetCommandBuffer;
+    if (!strcmp(name, "vkResetCommandPool")) return (PFN_vkResetCommandPool)m13_ResetCommandPool;
+    if (!strcmp(name, "vkEndCommandBuffer")) return (PFN_vkVoidFunction)m13_EndCommandBuffer;
+    if (!strcmp(name, "vkDestroyCommandPool")) return (PFN_vkDestroyCommandPool)m13_DestroyCommandPool;
+    if (!strcmp(name, "vkDestroyDevice")) return (PFN_vkDestroyDevice)m13_DestroyDevice;
+    if (!strcmp(name, "vkCreateImage")) return (PFN_vkCreateImage)m13_CreateImage;
+    if (!strcmp(name, "vkDestroyImage")) return (PFN_vkDestroyImage)m13_DestroyImage;
+    if (!strcmp(name, "vkCreateImageView")) return (PFN_vkCreateImageView)m13_CreateImageView;
+    if (!strcmp(name, "vkCreateRenderPass")) return (PFN_vkCreateRenderPass)m13_CreateRenderPass;
+    if (!strcmp(name, "vkCreateRenderPass2") || !strcmp(name, "vkCreateRenderPass2KHR")) return (PFN_vkVoidFunction)m13_CreateRenderPass2;
+    if (!strcmp(name, "vkCreateShaderModule")) return (PFN_vkCreateShaderModule)m13_CreateShaderModule;
+    if (!strcmp(name, "vkDestroyShaderModule")) return (PFN_vkDestroyShaderModule)m13_DestroyShaderModule;
+    if (!strcmp(name, "vkCreateComputePipelines")) return (PFN_vkCreateComputePipelines)m13_CreateComputePipelines;
+    PFN_vkVoidFunction dp = div_GetDeviceProcAddr(dev, name);
+    if (dp) return dp;
+
+    PFN_vkGetDeviceProcAddr gd = real_gdpa ? real_gdpa : (real_gdpa = (GdpaFn)dlsym(real_lib, "vkGetDeviceProcAddr"));
+    PFN_vkVoidFunction p = gd ? gd(dev, name) : NULL;
+    if (p) return p;
+    for (int i = 0; kAliases[i].from; i++) if (!strcmp(name, kAliases[i].from)) return gd ? gd(dev, kAliases[i].to) : NULL;
+    return NULL;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetInstanceProcAddr(VkInstance inst, const char *name) {
+    if (!name) return NULL;
+    if (inst && !g_real_inst) __sync_val_compare_and_swap(&g_real_inst, 0, (uint64_t)inst);
+    if (!strcmp(name, "vkGetInstanceProcAddr") || !strcmp(name, "vk_icdGetInstanceProcAddr")) return (PFN_vkVoidFunction)m13_GetInstanceProcAddr;
+    if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)m13_GetDeviceProcAddr;
+    if (!strcmp(name, "vkCreateDevice")) return (PFN_vkVoidFunction)m13_CreateDevice;
+    if (!strcmp(name, "vkEnumerateDeviceExtensionProperties")) return (PFN_vkVoidFunction)m13_EnumerateDeviceExtensionProperties;
+    if (!strcmp(name, "vkGetPhysicalDeviceProperties")) return (PFN_vkVoidFunction)m13_GetPhysicalDeviceProperties;
+    if (!strcmp(name, "vkGetPhysicalDeviceProperties2") || !strcmp(name, "vkGetPhysicalDeviceProperties2KHR")) return (PFN_vkVoidFunction)m13_GetPhysicalDeviceProperties2;
+    if (!strcmp(name, "vkGetPhysicalDeviceFeatures")) return (PFN_vkVoidFunction)m13_GetPhysicalDeviceFeatures;
+    if (!strcmp(name, "vkGetPhysicalDeviceFormatProperties")) return (PFN_vkVoidFunction)m13_GetPhysicalDeviceFormatProperties;
+    if (!strcmp(name, "vkGetPhysicalDeviceFormatProperties2") || !strcmp(name, "vkGetPhysicalDeviceFormatProperties2KHR")) return (PFN_vkVoidFunction)m13_GetPhysicalDeviceFormatProperties2;
+    if (!strcmp(name, "vkGetPhysicalDeviceImageFormatProperties")) return (PFN_vkVoidFunction)m13_GetPhysicalDeviceImageFormatProperties;
+    if (!strcmp(name, "vkGetPhysicalDeviceImageFormatProperties2") || !strcmp(name, "vkGetPhysicalDeviceImageFormatProperties2KHR")) return (PFN_vkVoidFunction)m13_GetPhysicalDeviceImageFormatProperties2;
+    if (!strcmp(name, "vkGetPhysicalDeviceFeatures2") || !strcmp(name, "vkGetPhysicalDeviceFeatures2KHR")) return (PFN_vkVoidFunction)m13_GetPhysicalDeviceFeatures2;
+    PFN_vkVoidFunction p = real_gipa((VkInstance)inst, name);
+    if (!p && g_real_inst && inst != (VkInstance)g_real_inst) p = real_gipa((VkInstance)g_real_inst, name);
+    return p;
+}
+
+static uint64_t g_vendor_dev_struct[32];
+
+__attribute__((visibility("default")))
+struct HwModule {
+    uint32_t tag; uint16_t mapi, hapi;
+    const char *id, *name, *author;
+    void *methods, *dso;
+    uint64_t reserved[16];
+} HMI;
+
+static int my_hal_open(void *mod, const char *id, void **out_dev) {
+    void **methods = *(void***)((char*)real_hmi + 32);
+    typedef int (*OpenFn)(void*, const char*, void**);
+    int r = ((OpenFn)methods[0])(mod, id, out_dev);
+    if (r == 0 && out_dev && *out_dev) {
+        memcpy(g_vendor_dev_struct, *out_dev, sizeof(g_vendor_dev_struct));
+        g_vendor_dev_struct[17] = (uint64_t)m13_GetInstanceProcAddr;
+        *out_dev = g_vendor_dev_struct;
+        log_msg("[m13] HAL open ok id=vk0, wrapper GIPA installed\n");
+    } else {
+        char b[128]; int n = snprintf(b, sizeof(b), "[m13] HAL open failed r=%d\n", r); write(2, b, n);
+    }
+    return r;
+}
+
+static void ensure_loaded(void) {
+    if (real_lib) return;
+    Dl_info di;
+    char dir[1024] = {0};
+    if (dladdr((void*)&m13_GetInstanceProcAddr, &di) && di.dli_fname) {
+        strncpy(dir, di.dli_fname, sizeof(dir) - 1);
+        char *slash = strrchr(dir, '/');
+        if (slash) *slash = 0;
+    }
+    char path[1280];
+    if (dir[0]) {
+        const char *pre[] = {
+            "libc_secshared.so", "libz.so", "liblog.so", "libion.so",
+            "libcutils.so", "libnativewindow.so", "libutilscallstack.so",
+            "libbishenggpucompiler_v200.so", NULL
+        };
+        for (int i = 0; pre[i]; i++) {
+            snprintf(path, sizeof(path), "%s/%s", dir, pre[i]);
+            dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+        }
+        snprintf(path, sizeof(path), "%s/libhvgr_vendor_orig.so", dir);
+        real_lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!real_lib) real_lib = dlopen("libhvgr_vendor_orig.so", RTLD_NOW | RTLD_LOCAL);
+    if (!real_lib) {
+        char b[512]; snprintf(b, sizeof(b), "[m13] failed to dlopen vendor ICD: %s\n", dlerror()); log_msg(b);
+        return;
+    }
+    real_gipa = (GipaFn)dlsym(real_lib, "vkGetInstanceProcAddr");
+    real_gdpa = (GdpaFn)dlsym(real_lib, "vkGetDeviceProcAddr");
+    real_hmi = dlsym(real_lib, "HMI");
+
+    if (real_gipa) {
+        Dl_info vdi;
+        if (dladdr((void*)real_gipa, &vdi) && vdi.dli_fbase) {
+            char *vb = (char*)vdi.dli_fbase;
+            unsigned int *b1 = (unsigned int*)(vb + 0x2c6fec);
+            unsigned int *b2 = (unsigned int*)(vb + 0x2c7114);
+            if (*b1 == 0x350006c0 && *b2 == 0x35fffd80) {
+                long ps = sysconf(_SC_PAGESIZE);
+                void *pg1 = (void*)((unsigned long)b1 & ~(unsigned long)(ps-1));
+                void *pg2 = (void*)((unsigned long)b2 & ~(unsigned long)(ps-1));
+                if (mprotect(pg1, ps, PROT_READ|PROT_WRITE|PROT_EXEC) == 0 && mprotect(pg2, ps, PROT_READ|PROT_WRITE|PROT_EXEC) == 0) {
+                    *b1 = 0xd503201f; *b2 = 0xd503201f;
+                    __builtin___clear_cache((char*)b1, (char*)b1+4);
+                    __builtin___clear_cache((char*)b2, (char*)b2+4);
+                    mprotect(pg1, ps, PROT_READ|PROT_EXEC);
+                    mprotect(pg2, ps, PROT_READ|PROT_EXEC);
+                    log_msg("[m13] vertexPipelineStoresAndAtomics validator unlocked (in-memory)\n");
+                }
+            }
+        }
+    }
+}
+
+__attribute__((constructor))
+static void m13_init(void) {
+    ensure_loaded();
+    if (real_hmi) {
+        memcpy(&HMI, real_hmi, 64);
+        static void *my_methods[8];
+        memset(my_methods, 0, sizeof(my_methods));
+        my_methods[0] = (void*)my_hal_open;
+        HMI.methods = my_methods;
+        log_msg("[m13] libmaleoon_wrap loaded (HMI ready)\n");
+    } else {
+        log_msg("[m13] WARNING: real_hmi missing!\n");
+    }
+}
+
+#include <pthread.h>
+__attribute__((visibility("default")))
+int wrap_noop_pthread_mutex_destroy(pthread_mutex_t *m) { (void)m; return 0; }
+__asm__(".globl pthread_mutex_destroy\n.set pthread_mutex_destroy, wrap_noop_pthread_mutex_destroy");
+
+__attribute__((visibility("default"))) VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance inst, const char *name) { return m13_GetInstanceProcAddr(inst, name); }
+__attribute__((visibility("default"))) VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance inst, const char *name) { return m13_GetInstanceProcAddr(inst, name); }
+__attribute__((visibility("default"))) VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice dev, const char *name) { return m13_GetDeviceProcAddr(dev, name); }
+__attribute__((visibility("default"))) VKAPI_ATTR VkResult VKAPI_CALL vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *v) { if (v && *v > 3) *v = 3; return VK_SUCCESS; }
