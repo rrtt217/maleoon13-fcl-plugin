@@ -11,7 +11,7 @@
 #include <dlfcn.h>
 #include <vulkan/vulkan.h>
 
-#define M13_NATIVE_WINDOW_MAGIC 0x5f77696e
+#define M13_NATIVE_WINDOW_MAGIC 0x5f776e64
 #define M13_NATIVE_BUFFER_MAGIC 0x5f626672
 
 typedef struct M13NativeBase {

@@ -15,7 +15,7 @@
 #include <elf.h>
 
 // Android ANativeWindow / ANativeWindowBuffer stable NDK/AOSP ABI (verified against /system/lib64/libvulkan.so)
-#define M13_NATIVE_WINDOW_MAGIC 0x5f77696e /* '_win' */
+#define M13_NATIVE_WINDOW_MAGIC 0x5f776e64 /* '_wnd' */
 #define M13_NATIVE_BUFFER_MAGIC 0x5f626672 /* '_bfr' */
 #define M13_NW_MIN_UNDEQUEUED_BUFFERS 3
 
