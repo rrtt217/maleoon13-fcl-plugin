@@ -1275,6 +1275,56 @@ static bool dev_pnext_needs_rewrite(VkStructureType st) {
            st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
 }
 
+static void m13_enable_huawei_shader_cache(VkDevice dev) {
+    const char *en = getenv("M13_SHADER_CACHE");
+    if (en && (strcmp(en, "0") == 0 || strcmp(en, "off") == 0 || strcmp(en, "false") == 0)) return;
+    typedef void (VKAPI_PTR *PFN_vkSetDeviceCacheDirHUAWEI)(VkDevice, const char*);
+    PFN_vkSetDeviceCacheDirHUAWEI setCacheDir = (PFN_vkSetDeviceCacheDirHUAWEI)dev_proc(dev, "vkSetDeviceCacheDirHUAWEI");
+    if (!setCacheDir) return;
+
+    char cacheDir[512] = {0};
+    const char *overrideDir = getenv("M13_SHADER_CACHE_DIR");
+    if (overrideDir && overrideDir[0]) {
+        strncpy(cacheDir, overrideDir, sizeof(cacheDir) - 1);
+    } else {
+        // Detect Android app package name from /proc/self/cmdline (e.g. "com.tungsten.fcl:game")
+        char pkg[256] = {0};
+        int fd = open("/proc/self/cmdline", O_RDONLY);
+        if (fd >= 0) {
+            ssize_t nr = read(fd, pkg, sizeof(pkg) - 1);
+            close(fd);
+            if (nr > 0) {
+                pkg[nr] = 0;
+                char *colon = strchr(pkg, ':');
+                if (colon) *colon = 0;
+            }
+        }
+        bool looksLikePkg = (pkg[0] != 0 && strchr(pkg, '.') != NULL && strchr(pkg, '/') == NULL);
+        if (looksLikePkg) {
+            char base[384];
+            snprintf(base, sizeof(base), "/data/user/0/%s/cache", pkg);
+            if (access(base, W_OK) == 0) {
+                snprintf(cacheDir, sizeof(cacheDir), "%s/m13_vk_cache", base);
+            } else {
+                snprintf(base, sizeof(base), "/data/data/%s/cache", pkg);
+                if (access(base, W_OK) == 0) {
+                    snprintf(cacheDir, sizeof(cacheDir), "%s/m13_vk_cache", base);
+                } else if (access("/sdcard/FCL", W_OK) == 0) {
+                    snprintf(cacheDir, sizeof(cacheDir), "/sdcard/FCL/m13_vk_cache");
+                }
+            }
+        }
+    }
+    if (!cacheDir[0]) return;
+    mkdir(cacheDir, 0775);
+    if (access(cacheDir, W_OK) != 0) return;
+
+    setCacheDir(dev, cacheDir);
+    char msg[600];
+    int n = snprintf(msg, sizeof(msg), "[m13] HUAWEI super_cache enabled: %s\n", cacheDir);
+    write(2, msg, n);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out) {
     VkDeviceCreateInfo local = *ci;
     const char **exts = (const char**)malloc(sizeof(const char*) * (ci->enabledExtensionCount + 1));
@@ -1384,6 +1434,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDevice(VkPhysicalDevice pd, cons
         pthread_mutex_lock(&g_lock);
         get_dev_state(*out, true);
         pthread_mutex_unlock(&g_lock);
+        m13_enable_huawei_shader_cache(*out);
     }
     return r;
 }

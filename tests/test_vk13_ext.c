@@ -3,8 +3,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <dlfcn.h>
 #include <vulkan/vulkan.h>
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
 
 static void *lh;
 static VkPhysicalDeviceMemoryProperties mp;
@@ -278,10 +287,55 @@ int main(void) {
     vkDestroyShaderModule(dev, fsm, NULL);
     vkDestroyDevice(dev, NULL);
 
-    if (r0 > 100 && r1 == 0 && r2 == 0) {
-        printf("VK13_EXT_GPU_TEST_PASSED\n");
-        return 0;
+    if (!(r0 > 100 && r1 == 0 && r2 == 0)) {
+        printf("VK13_EXT_EDS_PIXEL_FAILED\n");
+        return 11;
     }
-    printf("VK13_EXT_EDS_PIXEL_FAILED\n");
-    return 11;
+
+    // 8. Verify HUAWEI super_cache automatic disk pipeline caching across two separate VkDevices
+    char cacheRoot[256];
+    snprintf(cacheRoot, sizeof(cacheRoot), "./m13_test_cache_%d", (int)getpid());
+    setenv("M13_SHADER_CACHE_DIR", cacheRoot, 1);
+    double tCold = 0.0, tWarm = 0.0;
+    for (int run = 0; run < 2; run++) {
+        VkDevice d2 = NULL;
+        if (vkCD(pd, &(VkDeviceCreateInfo){VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, 0, NULL, NULL}, NULL, &d2) != VK_SUCCESS || !d2) {
+            printf("VK13_EXT_CACHE_DEV_FAILED\n"); return 12;
+        }
+        PFN_vkCreateShaderModule csm2 = (PFN_vkCreateShaderModule)gdpa(d2, "vkCreateShaderModule");
+        PFN_vkDestroyShaderModule dsm2 = (PFN_vkDestroyShaderModule)gdpa(d2, "vkDestroyShaderModule");
+        PFN_vkCreateDescriptorSetLayout cdsl2 = (PFN_vkCreateDescriptorSetLayout)gdpa(d2, "vkCreateDescriptorSetLayout");
+        PFN_vkCreatePipelineLayout cpl2 = (PFN_vkCreatePipelineLayout)gdpa(d2, "vkCreatePipelineLayout");
+        PFN_vkCreateComputePipelines ccp2 = (PFN_vkCreateComputePipelines)gdpa(d2, "vkCreateComputePipelines");
+        PFN_vkDestroyPipeline dp2 = (PFN_vkDestroyPipeline)gdpa(d2, "vkDestroyPipeline");
+        PFN_vkDestroyDevice dd2 = (PFN_vkDestroyDevice)gdpa(d2, "vkDestroyDevice");
+
+        VkDescriptorSetLayout dl2 = VK_NULL_HANDLE;
+        cdsl2(d2, &(VkDescriptorSetLayoutCreateInfo){VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 2, cb0}, NULL, &dl2);
+        VkPipelineLayout pl2 = VK_NULL_HANDLE;
+        cpl2(d2, &(VkPipelineLayoutCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &dl2, 0, NULL}, NULL, &pl2);
+        size_t sz2 = 0; uint32_t *c2 = read_spv("read_img.spv", &sz2);
+        VkShaderModule sm2 = VK_NULL_HANDLE;
+        csm2(d2, &(VkShaderModuleCreateInfo){VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sz2, c2}, NULL, &sm2);
+        free(c2);
+        VkComputePipelineCreateInfo ci2 = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+        ci2.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        ci2.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; ci2.stage.module = sm2; ci2.stage.pName = "main"; ci2.layout = pl2;
+        VkPipeline p2h = VK_NULL_HANDLE;
+        double t0 = now_ms();
+        VkResult rc2 = ccp2(d2, VK_NULL_HANDLE, 1, &ci2, NULL, &p2h);
+        double t1 = now_ms();
+        if (run == 0) tCold = t1 - t0; else tWarm = t1 - t0;
+        if (rc2 != VK_SUCCESS || !p2h) { printf("VK13_EXT_CACHE_PIPE_FAILED\n"); return 13; }
+        dp2(d2, p2h, NULL); dsm2(d2, sm2, NULL); dd2(d2, NULL);
+    }
+    char superDir[300];
+    snprintf(superDir, sizeof(superDir), "%s/super_cache", cacheRoot);
+    struct stat st;
+    int hasSuperCache = (stat(superDir, &st) == 0 && S_ISDIR(st.st_mode));
+    printf("HUAWEI super_cache: dirExists=%d cold=%.2fms warm=%.2fms\n", hasSuperCache, tCold, tWarm);
+    if (!hasSuperCache) { printf("VK13_EXT_SUPERCACHE_DIR_FAILED\n"); return 14; }
+
+    printf("VK13_EXT_GPU_TEST_PASSED\n");
+    return 0;
 }
