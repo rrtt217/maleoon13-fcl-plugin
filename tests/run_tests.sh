@@ -41,8 +41,8 @@ glslangValidator -V "$ROOT/tests/shaders/read_img.comp" -o "$WORK/read_img.spv"
 # 2) 编译隔离命名空间加载 hook（精确模拟 FCL hook.c 的 driverNs 参数）
 clang -shared -fPIC -O2 -Wall "$ROOT/tests/redirect_isolated.c" -o "$WORK/libredirect_iso.so" -ldl
 
-# 3) 编译 7 个测试程序
-TESTS="test_all test_div test_push_incr test_div_ind test_vp_loader test_fmt_subst test_comp_dump"
+# 3) 编译 8 个测试程序
+TESTS="test_all test_div test_push_incr test_div_ind test_vp_loader test_fmt_subst test_comp_dump test_vk13_ext"
 for t in $TESTS; do
     clang -O1 -Wall -Wno-incompatible-pointer-types-discards-qualifiers -Wno-unused-variable \
         -I"$INC" "$ROOT/tests/$t.c" -o "$WORK/$t" -ldl -lm

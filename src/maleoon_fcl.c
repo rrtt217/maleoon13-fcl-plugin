@@ -638,6 +638,7 @@ VkFormat m13_subst_vk_format(VkFormat f) {
         case VK_FORMAT_R16_SNORM: return VK_FORMAT_R16_SFLOAT;
         case VK_FORMAT_R8G8_SNORM:
         case VK_FORMAT_R16G16_SNORM: return VK_FORMAT_R16G16_SFLOAT;
+        case VK_FORMAT_R8G8B8_SNORM: return VK_FORMAT_R16G16B16_SFLOAT;
         case VK_FORMAT_R8G8B8A8_SNORM:
         case VK_FORMAT_R16G16B16A16_SNORM: return VK_FORMAT_R16G16B16A16_SFLOAT;
         default: return f;
@@ -846,12 +847,29 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateRenderPass2(VkDevice dev, const 
 }
 
 // --- Properties / features / extensions ---
+typedef struct UnlockedExt { const char *name; uint32_t specVersion; } UnlockedExt;
+static const UnlockedExt kUnlockedExts[] = {
+    { "VK_KHR_dynamic_rendering", 1 },
+    { "VK_KHR_copy_commands2", 1 },
+    { "VK_KHR_maintenance4", 2 },
+    { "VK_KHR_push_descriptor", 2 },
+    { "VK_EXT_vertex_attribute_divisor", 3 },
+    { "VK_EXT_extended_dynamic_state", 1 },
+    { "VK_EXT_extended_dynamic_state2", 1 },
+    { "VK_EXT_private_data", 1 },
+    { "VK_EXT_pipeline_creation_cache_control", 3 },
+    { "VK_EXT_subgroup_size_control", 2 },
+    { "VK_EXT_shader_demote_to_helper_invocation", 1 },
+    { "VK_KHR_shader_terminate_invocation", 1 },
+    { "VK_KHR_shader_integer_dot_product", 1 },
+    { "VK_EXT_tooling_info", 1 },
+};
+
 static bool is_unlocked_ext(const char *n) {
-    return strcmp(n, "VK_KHR_dynamic_rendering") == 0 ||
-           strcmp(n, "VK_KHR_copy_commands2") == 0 ||
-           strcmp(n, "VK_KHR_maintenance4") == 0 ||
-           strcmp(n, "VK_KHR_push_descriptor") == 0 ||
-           strcmp(n, "VK_EXT_vertex_attribute_divisor") == 0;
+    for (size_t i = 0; i < sizeof(kUnlockedExts)/sizeof(kUnlockedExts[0]); i++) {
+        if (strcmp(n, kUnlockedExts[i].name) == 0) return true;
+    }
+    return false;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL m13_EnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char *layer, uint32_t *pCount, VkExtensionProperties *pProps) {
@@ -859,16 +877,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_EnumerateDeviceExtensionProperties(VkP
     if (layer) return fn(pd, layer, pCount, pProps);
     uint32_t realCount = 0;
     fn(pd, NULL, &realCount, NULL);
-    VkExtensionProperties *buf = (VkExtensionProperties*)calloc(realCount + 8, sizeof(VkExtensionProperties));
+    const size_t extraCap = sizeof(kUnlockedExts)/sizeof(kUnlockedExts[0]);
+    VkExtensionProperties *buf = (VkExtensionProperties*)calloc(realCount + extraCap + 4, sizeof(VkExtensionProperties));
     fn(pd, NULL, &realCount, buf);
     uint32_t total = realCount;
-    const char *extras[] = { "VK_KHR_dynamic_rendering", "VK_KHR_copy_commands2", "VK_KHR_maintenance4", "VK_KHR_push_descriptor", "VK_EXT_vertex_attribute_divisor" };
-    for (int e = 0; e < 5; e++) {
+    for (size_t e = 0; e < extraCap; e++) {
         bool found = false;
-        for (uint32_t i = 0; i < realCount; i++) if (!strcmp(buf[i].extensionName, extras[e])) { found = true; break; }
+        for (uint32_t i = 0; i < realCount; i++) if (!strcmp(buf[i].extensionName, kUnlockedExts[e].name)) { found = true; break; }
         if (!found) {
-            strncpy(buf[total].extensionName, extras[e], VK_MAX_EXTENSION_NAME_SIZE - 1);
-            buf[total].specVersion = !strcmp(extras[e], "VK_KHR_push_descriptor") ? 2 : (!strcmp(extras[e], "VK_EXT_vertex_attribute_divisor") ? 3 : 1);
+            strncpy(buf[total].extensionName, kUnlockedExts[e].name, VK_MAX_EXTENSION_NAME_SIZE - 1);
+            buf[total].specVersion = kUnlockedExts[e].specVersion;
             total++;
         }
     }
@@ -900,6 +918,24 @@ static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceProperties2(VkPhysicalDev
             ((VkPhysicalDevicePushDescriptorPropertiesKHR*)b)->maxPushDescriptors = 64;
         } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT) {
             ((VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT*)b)->maxVertexAttribDivisor = 128;
+        } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES) {
+            VkPhysicalDeviceVulkan13Properties *p13 = (VkPhysicalDeviceVulkan13Properties*)b;
+            // Vendor fills Maintenance4Properties::maxBufferSize but leaves Vulkan13Properties::maxBufferSize == 0
+            if (p13->maxBufferSize == 0 && fn) {
+                VkPhysicalDeviceMaintenance4Properties pm4 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES };
+                VkPhysicalDeviceProperties2 tmp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pm4 };
+                fn(pd, &tmp);
+                p13->maxBufferSize = pm4.maxBufferSize ? pm4.maxBufferSize : 4294901760ULL;
+            }
+            if (p13->requiredSubgroupSizeStages == 0 && fn) {
+                VkPhysicalDeviceSubgroupSizeControlProperties pssc = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES };
+                VkPhysicalDeviceProperties2 tmp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pssc };
+                fn(pd, &tmp);
+                if (pssc.minSubgroupSize) p13->minSubgroupSize = pssc.minSubgroupSize;
+                if (pssc.maxSubgroupSize) p13->maxSubgroupSize = pssc.maxSubgroupSize;
+                if (pssc.maxComputeWorkgroupSubgroups) p13->maxComputeWorkgroupSubgroups = pssc.maxComputeWorkgroupSubgroups;
+                if (pssc.requiredSubgroupSizeStages) p13->requiredSubgroupSizeStages = pssc.requiredSubgroupSizeStages;
+            }
         }
     }
 }
@@ -917,11 +953,40 @@ static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceFeatures2(VkPhysicalDevic
     for (VkBaseOutStructure *b = (VkBaseOutStructure*)pF->pNext; b; b = b->pNext) {
         if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
             VkPhysicalDeviceVulkan13Features *f = (VkPhysicalDeviceVulkan13Features*)b;
-            f->dynamicRendering = VK_TRUE; f->maintenance4 = VK_TRUE;
+            f->dynamicRendering = VK_TRUE;
+            f->maintenance4 = VK_TRUE;
+            f->privateData = VK_TRUE;
+            f->pipelineCreationCacheControl = VK_TRUE;
+            f->subgroupSizeControl = VK_TRUE;
+            f->computeFullSubgroups = VK_TRUE;
+            f->shaderDemoteToHelperInvocation = VK_TRUE;
+            f->shaderTerminateInvocation = VK_TRUE;
+            f->shaderIntegerDotProduct = VK_TRUE;
         } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR) {
             ((VkPhysicalDeviceDynamicRenderingFeaturesKHR*)b)->dynamicRendering = VK_TRUE;
         } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR) {
             ((VkPhysicalDeviceMaintenance4FeaturesKHR*)b)->maintenance4 = VK_TRUE;
+        } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES) {
+            ((VkPhysicalDevicePrivateDataFeatures*)b)->privateData = VK_TRUE;
+        } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES) {
+            ((VkPhysicalDevicePipelineCreationCacheControlFeatures*)b)->pipelineCreationCacheControl = VK_TRUE;
+        } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES) {
+            VkPhysicalDeviceSubgroupSizeControlFeatures *sf = (VkPhysicalDeviceSubgroupSizeControlFeatures*)b;
+            sf->subgroupSizeControl = VK_TRUE;
+            sf->computeFullSubgroups = VK_TRUE;
+        } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES) {
+            ((VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures*)b)->shaderDemoteToHelperInvocation = VK_TRUE;
+        } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES) {
+            ((VkPhysicalDeviceShaderTerminateInvocationFeatures*)b)->shaderTerminateInvocation = VK_TRUE;
+        } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES) {
+            ((VkPhysicalDeviceShaderIntegerDotProductFeatures*)b)->shaderIntegerDotProduct = VK_TRUE;
+        } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT) {
+            ((VkPhysicalDeviceExtendedDynamicStateFeaturesEXT*)b)->extendedDynamicState = VK_TRUE;
+        } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT) {
+            VkPhysicalDeviceExtendedDynamicState2FeaturesEXT *ef2 = (VkPhysicalDeviceExtendedDynamicState2FeaturesEXT*)b;
+            ef2->extendedDynamicState2 = VK_TRUE;
+            ef2->extendedDynamicState2LogicOp = VK_FALSE; // HW lacks logicOp
+            ef2->extendedDynamicState2PatchControlPoints = VK_FALSE;
         } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT) {
             VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT *df = (VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT*)b;
             df->vertexAttributeInstanceRateDivisor = VK_TRUE; df->vertexAttributeInstanceRateZeroDivisor = VK_FALSE;
@@ -1189,6 +1254,8 @@ static size_t known_struct_size(VkStructureType st) {
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES: return sizeof(VkPhysicalDevicePrivateDataFeatures);
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES: return sizeof(VkPhysicalDevicePipelineCreationCacheControlFeatures);
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES: return sizeof(VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES: return sizeof(VkPhysicalDeviceShaderTerminateInvocationFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES: return sizeof(VkPhysicalDeviceShaderIntegerDotProductFeatures);
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: return sizeof(VkPhysicalDeviceSubgroupSizeControlFeatures);
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES: return sizeof(VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures);
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT: return sizeof(VkPhysicalDeviceRobustness2FeaturesEXT);
@@ -1334,6 +1401,34 @@ static const struct Alias kAliases[] = {
     { "vkGetDeviceBufferMemoryRequirementsKHR", "vkGetDeviceBufferMemoryRequirements" },
     { "vkGetDeviceImageMemoryRequirementsKHR", "vkGetDeviceImageMemoryRequirements" },
     { "vkGetDeviceImageSparseMemoryRequirementsKHR", "vkGetDeviceImageSparseMemoryRequirements" },
+    // Synchronization2 KHR aliases
+    { "vkCmdPipelineBarrier2KHR", "vkCmdPipelineBarrier2" },
+    { "vkCmdSetEvent2KHR", "vkCmdSetEvent2" },
+    { "vkCmdResetEvent2KHR", "vkCmdResetEvent2" },
+    { "vkCmdWaitEvents2KHR", "vkCmdWaitEvents2" },
+    { "vkCmdWriteTimestamp2KHR", "vkCmdWriteTimestamp2" },
+    { "vkQueueSubmit2KHR", "vkQueueSubmit2" },
+    // Extended Dynamic State 1 & 2 EXT aliases
+    { "vkCmdSetCullModeEXT", "vkCmdSetCullMode" },
+    { "vkCmdSetFrontFaceEXT", "vkCmdSetFrontFace" },
+    { "vkCmdSetPrimitiveTopologyEXT", "vkCmdSetPrimitiveTopology" },
+    { "vkCmdSetViewportWithCountEXT", "vkCmdSetViewportWithCount" },
+    { "vkCmdSetScissorWithCountEXT", "vkCmdSetScissorWithCount" },
+    { "vkCmdBindVertexBuffers2EXT", "vkCmdBindVertexBuffers2" },
+    { "vkCmdSetDepthTestEnableEXT", "vkCmdSetDepthTestEnable" },
+    { "vkCmdSetDepthWriteEnableEXT", "vkCmdSetDepthWriteEnable" },
+    { "vkCmdSetDepthCompareOpEXT", "vkCmdSetDepthCompareOp" },
+    { "vkCmdSetDepthBoundsTestEnableEXT", "vkCmdSetDepthBoundsTestEnable" },
+    { "vkCmdSetStencilTestEnableEXT", "vkCmdSetStencilTestEnable" },
+    { "vkCmdSetStencilOpEXT", "vkCmdSetStencilOp" },
+    { "vkCmdSetRasterizerDiscardEnableEXT", "vkCmdSetRasterizerDiscardEnable" },
+    { "vkCmdSetDepthBiasEnableEXT", "vkCmdSetDepthBiasEnable" },
+    { "vkCmdSetPrimitiveRestartEnableEXT", "vkCmdSetPrimitiveRestartEnable" },
+    // Private Data EXT aliases
+    { "vkCreatePrivateDataSlotEXT", "vkCreatePrivateDataSlot" },
+    { "vkDestroyPrivateDataSlotEXT", "vkDestroyPrivateDataSlot" },
+    { "vkSetPrivateDataEXT", "vkSetPrivateData" },
+    { "vkGetPrivateDataEXT", "vkGetPrivateData" },
     { NULL, NULL }
 };
 
@@ -1390,7 +1485,11 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetInstanceProcAddr(VkInstan
     if (!strcmp(name, "vkGetPhysicalDeviceImageFormatProperties2") || !strcmp(name, "vkGetPhysicalDeviceImageFormatProperties2KHR")) return (PFN_vkVoidFunction)m13_GetPhysicalDeviceImageFormatProperties2;
     if (!strcmp(name, "vkGetPhysicalDeviceFeatures2") || !strcmp(name, "vkGetPhysicalDeviceFeatures2KHR")) return (PFN_vkVoidFunction)m13_GetPhysicalDeviceFeatures2;
     PFN_vkVoidFunction p = real_gipa((VkInstance)inst, name);
-    if (!p && g_real_inst && inst != (VkInstance)g_real_inst) p = real_gipa((VkInstance)g_real_inst, name);
+    if (!p && !strcmp(name, "vkGetPhysicalDeviceToolPropertiesEXT")) p = real_gipa((VkInstance)inst, "vkGetPhysicalDeviceToolProperties");
+    if (!p && g_real_inst && inst != (VkInstance)g_real_inst) {
+        p = real_gipa((VkInstance)g_real_inst, name);
+        if (!p && !strcmp(name, "vkGetPhysicalDeviceToolPropertiesEXT")) p = real_gipa((VkInstance)g_real_inst, "vkGetPhysicalDeviceToolProperties");
+    }
     return p;
 }
 
