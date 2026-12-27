@@ -96,8 +96,19 @@ static void ensure_loader(void) {
             setenv("M13_SYNC_PRESENT", "0", 1);
         }
         const char *path = getenv("M13_REAL_VULKAN");
-        if (!path || !path[0]) path = "/system/lib64/libvulkan.so";
-        g_realVk = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        if (!path || !path[0]) {
+            // Inside FCL (VULKAN_DRIVER_SYSTEM=1 + VKSHIM_ENABLE=1 + VKSHIM_LOADER_PATH=.../libm13_vkloader.so),
+            // invoke FCL's exported loadCustomVulkan() so libvulkan.so still loads our custom driverNs ICD (libmaleoon_wrap.so).
+            if (getenv("DRIVER_PATH") && getenv("DRIVER_LIB")) {
+                void *(*fnLoadCustom)(void) = (void*(*)(void))dlsym(RTLD_DEFAULT, "loadCustomVulkan");
+                if (fnLoadCustom) {
+                    g_realVk = fnLoadCustom();
+                    if (g_realVk) llog("[m13-loader] acquired custom-driver libvulkan handle via loadCustomVulkan()\n");
+                }
+            }
+            path = "/system/lib64/libvulkan.so";
+        }
+        if (!g_realVk) g_realVk = dlopen(path, RTLD_NOW | RTLD_LOCAL);
         if (!g_realVk) g_realVk = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
         if (g_realVk) {
             g_realGdpa = (PFN_vkGetDeviceProcAddr)dlsym(g_realVk, "vkGetDeviceProcAddr");
