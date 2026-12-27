@@ -15,7 +15,7 @@ layout(push_constant) uniform PC {
     uint indStrideWords;  // stride between indirect commands in uint32 words
     uint drawCount;       // number of indirect commands (1 for direct mode)
     uint maxDstElem;      // max destination element index allowed (slice guard)
-    uint mode;            // 0 = direct, 1 = indirect
+    uint mode;            // 0 = direct, 1 = drawIndirect, 2 = drawIndexedIndirect
     uint pad0;
 } pc;
 
@@ -38,10 +38,11 @@ void main() {
             copy_elem(srcIdx, dstIdx);
         }
     } else {
+        uint firstInstWordOff = (pc.mode == 2u) ? 4u : 3u;
         for (uint d = 0; d < pc.drawCount; d++) {
             uint baseW = (pc.indByteOffset >> 2) + d * pc.indStrideWords;
             uint instCount = ind.data[baseW + 1u];
-            uint firstInst = ind.data[baseW + 3u];
+            uint firstInst = ind.data[baseW + firstInstWordOff];
             if (instCount > 65536u) instCount = 65536u;
             for (uint i = tid; i < instCount; i += totalThreads) {
                 uint srcIdx = (pc.divisor == 0u) ? firstInst : (firstInst + i / pc.divisor);

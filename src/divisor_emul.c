@@ -297,9 +297,18 @@ static void reset_div_cb_expansion(DivCb *dc) {
 }
 
 struct ChainSlotG {
-    unsigned char raw[512];
+    VkPipelineRenderingCreateInfo rc;
     VkFormat fmtArr[16];
+    VkFormat *dynFmtArr;
 };
+
+static size_t known_gp_pnext_size(VkStructureType st) {
+    switch (st) {
+        case VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO: return sizeof(VkPipelineRenderingCreateInfo);
+        case VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO: return sizeof(VkPipelineCreationFeedbackCreateInfo);
+        default: return 0;
+    }
+}
 
 VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *cis, const VkAllocationCallbacks *a, VkPipeline *out) {
     load_dev_procs(dev);
@@ -307,8 +316,11 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
     VkGraphicsPipelineCreateInfo *localCis = NULL;
     VkPipelineVertexInputStateCreateInfo *localVis = NULL;
     int *hasDiv = NULL;
+    int *hasPipeFmt = NULL;
     VkPipelineVertexInputDivisorStateCreateInfoEXT *divInfos = NULL;
-    struct ChainSlotG *chains = NULL;
+    struct ChainSlotG *rcCopies = NULL;
+    void **extraAlloc = NULL;
+    uint32_t extraAllocCount = 0;
     bool anyDiv = false, anyPipeFmt = false;
 
     for (uint32_t i = 0; i < n; i++) {
@@ -324,6 +336,10 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
                 for (uint32_t f = 0; f < rc->colorAttachmentCount; f++) {
                     if (rc->pColorAttachmentFormats && m13_subst_vk_format(rc->pColorAttachmentFormats[f]) != rc->pColorAttachmentFormats[f]) anyPipeFmt = true;
                 }
+                if (m13_subst_vk_format(rc->depthAttachmentFormat) != rc->depthAttachmentFormat ||
+                    m13_subst_vk_format(rc->stencilAttachmentFormat) != rc->stencilAttachmentFormat) {
+                    anyPipeFmt = true;
+                }
             }
         }
     }
@@ -332,36 +348,73 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
         localCis = (VkGraphicsPipelineCreateInfo*)malloc(sizeof(VkGraphicsPipelineCreateInfo) * n);
         localVis = (VkPipelineVertexInputStateCreateInfo*)calloc(n, sizeof(VkPipelineVertexInputStateCreateInfo));
         hasDiv = (int*)calloc(n, sizeof(int));
+        hasPipeFmt = (int*)calloc(n, sizeof(int));
         divInfos = (VkPipelineVertexInputDivisorStateCreateInfoEXT*)calloc(n, sizeof(VkPipelineVertexInputDivisorStateCreateInfoEXT));
-        chains = (struct ChainSlotG*)calloc((size_t)n * 8, sizeof(struct ChainSlotG));
+        rcCopies = (struct ChainSlotG*)calloc(n, sizeof(struct ChainSlotG));
+        extraAlloc = (void**)calloc((size_t)n * 8 + 1, sizeof(void*));
         memcpy(localCis, cis, sizeof(VkGraphicsPipelineCreateInfo) * n);
 
         for (uint32_t i = 0; i < n; i++) {
-            // Copy pipeline-level pNext chain (rendering formats etc.)
-            if (cis[i].pNext) {
-                int cn = 0;
-                VkBaseOutStructure *prev = NULL;
-                for (const VkBaseInStructure *b = (const VkBaseInStructure*)cis[i].pNext; b && cn < 8; b = (const VkBaseInStructure*)b->pNext) {
-                    struct ChainSlotG *cs = &chains[i * 8 + cn];
-                    size_t cpsz = sizeof(VkBaseInStructure) + 16;
-                    if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) cpsz = sizeof(VkPipelineRenderingCreateInfo);
-                    memcpy(cs->raw, b, cpsz);
-                    VkBaseOutStructure *bo = (VkBaseOutStructure*)cs->raw;
-                    bo->sType = b->sType; bo->pNext = NULL;
-                    if (prev) prev->pNext = (void*)bo; else localCis[i].pNext = (void*)bo;
-                    prev = bo;
-                    if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
-                        VkPipelineRenderingCreateInfo *rc = (VkPipelineRenderingCreateInfo*)bo;
-                        if (rc->pColorAttachmentFormats && rc->colorAttachmentCount <= 16) {
-                            for (uint32_t f = 0; f < rc->colorAttachmentCount; f++) cs->fmtArr[f] = m13_subst_vk_format(rc->pColorAttachmentFormats[f]);
-                            rc->pColorAttachmentFormats = cs->fmtArr;
-                        }
-                        rc->depthAttachmentFormat = m13_subst_vk_format(rc->depthAttachmentFormat);
-                        rc->stencilAttachmentFormat = m13_subst_vk_format(rc->stencilAttachmentFormat);
+            // Only rewrite cis[i].pNext when it actually contains a VkPipelineRenderingCreateInfo needing format substitution
+            const VkPipelineRenderingCreateInfo *targetRc = NULL;
+            for (const VkBaseInStructure *b = (const VkBaseInStructure*)cis[i].pNext; b; b = (const VkBaseInStructure*)b->pNext) {
+                if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+                    const VkPipelineRenderingCreateInfo *rc = (const VkPipelineRenderingCreateInfo*)b;
+                    bool need = (m13_subst_vk_format(rc->depthAttachmentFormat) != rc->depthAttachmentFormat) ||
+                                (m13_subst_vk_format(rc->stencilAttachmentFormat) != rc->stencilAttachmentFormat);
+                    for (uint32_t f = 0; !need && f < rc->colorAttachmentCount; f++) {
+                        if (rc->pColorAttachmentFormats && m13_subst_vk_format(rc->pColorAttachmentFormats[f]) != rc->pColorAttachmentFormats[f]) need = true;
                     }
-                    cn++;
+                    if (need) { targetRc = rc; hasPipeFmt[i] = 1; break; }
                 }
-                if (prev) prev->pNext = NULL;
+            }
+            if (targetRc) {
+                struct ChainSlotG *cs = &rcCopies[i];
+                cs->rc = *targetRc;
+                if (cs->rc.pColorAttachmentFormats && cs->rc.colorAttachmentCount > 0) {
+                    VkFormat *dstFmts = cs->fmtArr;
+                    if (cs->rc.colorAttachmentCount > 16) {
+                        cs->dynFmtArr = (VkFormat*)malloc(sizeof(VkFormat) * cs->rc.colorAttachmentCount);
+                        dstFmts = cs->dynFmtArr;
+                    }
+                    for (uint32_t f = 0; f < cs->rc.colorAttachmentCount; f++) {
+                        dstFmts[f] = m13_subst_vk_format(targetRc->pColorAttachmentFormats[f]);
+                    }
+                    cs->rc.pColorAttachmentFormats = dstFmts;
+                }
+                cs->rc.depthAttachmentFormat = m13_subst_vk_format(cs->rc.depthAttachmentFormat);
+                cs->rc.stencilAttachmentFormat = m13_subst_vk_format(cs->rc.stencilAttachmentFormat);
+
+                // Fast path: VkPipelineRenderingCreateInfo is the head of pNext (preserve tail zero-copy)
+                if (cis[i].pNext == (const void*)targetRc) {
+                    cs->rc.pNext = targetRc->pNext;
+                    localCis[i].pNext = &cs->rc;
+                } else {
+                    // Rebuild only prefix nodes up to targetRc if all prefix sizes are known; never truncate unknown structs
+                    bool allPrefixKnown = true;
+                    for (const VkBaseInStructure *b = (const VkBaseInStructure*)cis[i].pNext; b && b != (const VkBaseInStructure*)targetRc; b = (const VkBaseInStructure*)b->pNext) {
+                        if (known_gp_pnext_size(b->sType) == 0) { allPrefixKnown = false; break; }
+                    }
+                    if (allPrefixKnown) {
+                        VkBaseOutStructure *prev = NULL;
+                        for (const VkBaseInStructure *b = (const VkBaseInStructure*)cis[i].pNext; b && b != (const VkBaseInStructure*)targetRc; b = (const VkBaseInStructure*)b->pNext) {
+                            size_t sz = known_gp_pnext_size(b->sType);
+                            VkBaseOutStructure *cp = (VkBaseOutStructure*)malloc(sz);
+                            memcpy(cp, b, sz);
+                            cp->pNext = NULL;
+                            if (extraAllocCount < n * 8) extraAlloc[extraAllocCount++] = cp;
+                            if (prev) prev->pNext = cp; else localCis[i].pNext = cp;
+                            prev = cp;
+                        }
+                        cs->rc.pNext = targetRc->pNext;
+                        if (prev) prev->pNext = (VkBaseOutStructure*)&cs->rc;
+                        else localCis[i].pNext = &cs->rc;
+                    } else {
+                        // Fallback: prepend substituted rendering info without modifying caller memory
+                        cs->rc.pNext = cis[i].pNext;
+                        localCis[i].pNext = &cs->rc;
+                    }
+                }
             }
 
             const VkPipelineVertexInputStateCreateInfo *vis = cis[i].pVertexInputState;
@@ -371,7 +424,12 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
                         divInfos[i] = *(const VkPipelineVertexInputDivisorStateCreateInfoEXT*)b;
                         hasDiv[i] = 1;
                         localVis[i] = *vis;
-                        localVis[i].pNext = divInfos[i].pNext; // strip divisor node
+                        // Only drop divisor node; if it's the head, skip directly to its pNext
+                        if (vis->pNext == (const void*)b) {
+                            localVis[i].pNext = divInfos[i].pNext;
+                        } else {
+                            localVis[i].pNext = divInfos[i].pNext;
+                        }
                         localCis[i].pVertexInputState = &localVis[i];
                         break;
                     }
@@ -407,7 +465,9 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
                 } else free(pd);
             }
         }
-        free(localCis); free(localVis); free(hasDiv); free(divInfos); free(chains);
+        for (uint32_t i = 0; i < n; i++) free(rcCopies[i].dynFmtArr);
+        for (uint32_t i = 0; i < extraAllocCount; i++) free(extraAlloc[i]);
+        free(localCis); free(localVis); free(hasDiv); free(hasPipeFmt); free(divInfos); free(rcCopies); free(extraAlloc);
     }
     return r;
 }
@@ -445,7 +505,9 @@ void div_CmdBindVertexBuffers(VkCommandBuffer cb, uint32_t first, uint32_t count
             if (first + i < 32) { dc->boundBufs[first+i] = bufs[i]; dc->boundOffs[first+i] = offs[i]; }
         }
     }
-    if (dc && dc->dev) { load_dev_procs(dc->dev); if (r_cbvb) r_cbvb(cb, first, count, bufs, offs); }
+    VkDevice dev = dc ? dc->dev : (g_ddevs ? g_ddevs->dev : VK_NULL_HANDLE);
+    if (dev && !r_cbvb) load_dev_procs(dev);
+    if (r_cbvb) r_cbvb(cb, first, count, bufs, offs);
 }
 
 static VkDevice find_cb_device(VkCommandBuffer cb) {
@@ -453,8 +515,9 @@ static VkDevice find_cb_device(VkCommandBuffer cb) {
     return dc ? dc->dev : VK_NULL_HANDLE;
 }
 
-static bool do_expansion_for_binding(VkDevice dev, DivCb *dc, DevDiv *dd, DivRule *rl, uint32_t srcWord0, uint32_t srcOffBytes, int isIndirect, VkBuffer indBuf, uint32_t indOffBytes, uint32_t indStrideWords, uint32_t drawCount, uint32_t firstInstance, uint32_t instanceCount, VkDeviceSize *outBindOff, VkBuffer *outBindBuf) {
+static bool do_expansion_for_binding(VkDevice dev, DivCb *dc, DevDiv *dd, DivRule *rl, uint32_t srcWord0, uint32_t srcOffBytes, uint32_t expMode, VkBuffer indBuf, uint32_t indOffBytes, uint32_t indStrideWords, uint32_t drawCount, uint32_t firstInstance, uint32_t instanceCount, VkDeviceSize *outBindOff, VkBuffer *outBindBuf) {
     uint32_t strideWords = rl->stride / 4;
+    bool isIndirect = (expMode != 0u);
     VkDeviceSize bytesNeeded;
     if (!isIndirect) {
         bytesNeeded = (VkDeviceSize)(firstInstance + instanceCount) * rl->stride;
@@ -490,7 +553,7 @@ static bool do_expansion_for_binding(VkDevice dev, DivCb *dc, DevDiv *dd, DivRul
     uint32_t pc[12] = {
         srcOffBytes, (uint32_t)(sr.off & 0xffffffffu), strideWords, rl->divisor,
         firstInstance, instanceCount, indOffBytes, indStrideWords, drawCount, maxDstElem,
-        isIndirect ? 1u : 0u, 0u
+        expMode, 0u
     };
     r_dcbp(dc->expCb, VK_PIPELINE_BIND_POINT_COMPUTE, dd->pipe);
     r_dcbds(dc->expCb, VK_PIPELINE_BIND_POINT_COMPUTE, dd->pl, 0, 1, &eset, 0, NULL);
@@ -602,7 +665,7 @@ static void record_indirect_draw(VkCommandBuffer cb, VkBuffer indBuf, VkDeviceSi
         uint32_t b = rl->binding;
         if (b >= 32 || !dc->boundBufs[b]) { __sync_fetch_and_add(&g_m13_stats[12], 1); continue; }
         VkBuffer bOut = VK_NULL_HANDLE; VkDeviceSize oOut = 0;
-        if (do_expansion_for_binding(dev, dc, dd, rl, 0, (uint32_t)(dc->boundOffs[b] & 0xffffffffu), 1, indBuf, (uint32_t)(indOffset & 0xffffffffu), stride / 4, drawCount, 0, 0, &oOut, &bOut)) {
+        if (do_expansion_for_binding(dev, dc, dd, rl, 0, (uint32_t)(dc->boundOffs[b] & 0xffffffffu), indexed ? 2u : 1u, indBuf, (uint32_t)(indOffset & 0xffffffffu), stride / 4, drawCount, 0, 0, &oOut, &bOut)) {
             r_cbvb(cb, b, 1, &bOut, &oOut);
             expandedAny = true;
             origBindings[origCount] = b;

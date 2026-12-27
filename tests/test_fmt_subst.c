@@ -85,11 +85,16 @@ int main(void) {
     G(PFN_vkQueueSubmit,vkQueueSubmit); G(PFN_vkWaitForFences,vkWaitForFences);
     G(PFN_vkCmdCopyBufferToImage,vkCmdCopyBufferToImage); G(PFN_vkCmdBindDescriptorSets,vkCmdBindDescriptorSets);
 
-    // Render target: RGBA16_SNORM with COLOR_ATTACHMENT usage
-    VkImageCreateInfo ii={VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO}; ii.imageType=VK_IMAGE_TYPE_2D; ii.format=VK_FORMAT_R16G16B16A16_SNORM;
+    // Render target: RGBA16_SNORM with COLOR_ATTACHMENT usage + pNext VkImageFormatListCreateInfo immutability check
+    VkFormat viewFmts[1] = { VK_FORMAT_R16G16B16A16_SNORM };
+    VkImageFormatListCreateInfo fli = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL, 1, viewFmts };
+    VkImageCreateInfo ii={VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &fli}; ii.imageType=VK_IMAGE_TYPE_2D; ii.format=VK_FORMAT_R16G16B16A16_SNORM;
     ii.extent.width=16;ii.extent.height=16;ii.extent.depth=1;ii.mipLevels=1;ii.arrayLayers=1;ii.samples=VK_SAMPLE_COUNT_1_BIT;
     ii.tiling=VK_IMAGE_TILING_OPTIMAL; ii.usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
     VkImage rt; VkResult irc = vkCreateImage(dev,&ii,NULL,&rt);
+    if (fli.pNext != NULL || viewFmts[0] != VK_FORMAT_R16G16B16A16_SNORM) {
+        printf("FORMAT_SUBST_PNEXT_MUTATED_FAILED\n"); return 1;
+    }
     VkMemoryRequirements mr; vkGetImageMemoryRequirements(dev,rt,&mr);
     VkMemoryAllocateInfo am={VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,NULL,mr.size,pick_mem(mr.memoryTypeBits,1)};
     VkDeviceMemory mrt; vkAllocateMemory(dev,&am,NULL,&mrt); vkBindImageMemory(dev,rt,mrt,0);
@@ -193,7 +198,7 @@ int main(void) {
     vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,0,0,NULL,0,NULL,1,&pbar);
     vkCmdBeginRendering(cmd,&ri);
     VkViewport vps={0,0,16,16,0.0f,1.0f}; vkCmdSetViewport(cmd,0,1,&vps);
-    VkRect2D scr={0,0,{16,16}}; vkCmdSetScissor(cmd,0,1,&scr);
+    VkRect2D scr={{0,0},{16,16}}; vkCmdSetScissor(cmd,0,1,&scr);
     vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,gp);
     vkCmdDraw(cmd,3,1,0,0);
     vkCmdEndRendering(cmd);

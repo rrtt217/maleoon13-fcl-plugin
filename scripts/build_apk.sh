@@ -34,7 +34,6 @@ fi
 
 # 3) 编译 C 包装层
 clang -shared -fPIC -O2 -Wall -Wno-unused-function \
-    -Wno-incompatible-function-pointer-types -Wno-incompatible-pointer-types-discards-qualifiers \
     -I"$INC" -I"$ROOT/src" \
     "$ROOT/src/maleoon_fcl.c" "$ROOT/src/divisor_emul.c" \
     -o "$BUILD/libmaleoon_wrap.so" -ldl

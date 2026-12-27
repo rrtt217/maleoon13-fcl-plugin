@@ -67,8 +67,13 @@ int main(void) {
     GD(PFN_vkCmdBindPipeline, vkCmdBindPipeline); GD(PFN_vkCmdBindVertexBuffers, vkCmdBindVertexBuffers);
     GD(PFN_vkCmdDraw, vkCmdDraw); GD(PFN_vkCmdDrawIndirect, vkCmdDrawIndirect); GD(PFN_vkCmdDrawIndexedIndirect, vkCmdDrawIndexedIndirect); GD(PFN_vkCmdSetViewport, vkCmdSetViewport); GD(PFN_vkCmdSetScissor, vkCmdSetScissor);
 
-    // Quad vertex buffer (per-vertex)
-    float quad[12] = { -0.15f,-0.3f, 0.15f,-0.3f, 0.15f,0.3f,  -0.15f,-0.3f, 0.15f,0.3f, -0.15f,0.3f };
+    // Two quads in one vertex buffer:
+    // vertices 0..5 (top half y in [-0.8, -0.2]) for vkCmdDrawIndirect
+    // vertices 6..11 (bottom half y in [+0.2, +0.8]) for vkCmdDrawIndexedIndirect with vertexOffset=6
+    float quad[24] = {
+        -0.15f,-0.8f,  0.15f,-0.8f,  0.15f,-0.2f,  -0.15f,-0.8f,  0.15f,-0.2f, -0.15f,-0.2f,
+        -0.15f, 0.2f,  0.15f, 0.2f,  0.15f, 0.8f,  -0.15f, 0.2f,  0.15f, 0.8f, -0.15f, 0.8f,
+    };
     // Instance buffer stride 32 (vec4 instPos, vec4 instColor), 4 elements:
     // E0: x=-0.6, red; E1: x=0.0, green; E2: x=0.0, blue; E3: x=+0.6, yellow
     float instData[32] = {
@@ -79,13 +84,13 @@ int main(void) {
     };
     // Allocate buffers with HOST_VISIBLE to simplify upload (GPU compute reads regardless of host visibility)
     VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-    bi.size = 128; bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    bi.size = 256; bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VkBuffer vbPos, vbInst; p_vkCreateBuffer(dev, &bi, NULL, &vbPos); p_vkCreateBuffer(dev, &bi, NULL, &vbInst);
     VkMemoryRequirements mPos, mInst; p_vkGetBufferMemoryRequirements(dev, vbPos, &mPos); p_vkGetBufferMemoryRequirements(dev, vbInst, &mInst);
     VkMemoryAllocateInfo am = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mPos.size, pick_mem(mPos.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) };
     VkDeviceMemory mmPos, mmInst; p_vkAllocateMemory(dev, &am, NULL, &mmPos); am.allocationSize = mInst.size; p_vkAllocateMemory(dev, &am, NULL, &mmInst);
     p_vkBindBufferMemory(dev, vbPos, mmPos, 0); p_vkBindBufferMemory(dev, vbInst, mmInst, 0);
-    void *p1=NULL, *p2=NULL; p_vkMapMemory(dev, mmPos, 0, 128, 0, &p1); p_vkMapMemory(dev, mmInst, 0, 128, 0, &p2);
+    void *p1=NULL, *p2=NULL; p_vkMapMemory(dev, mmPos, 0, 256, 0, &p1); p_vkMapMemory(dev, mmInst, 0, 256, 0, &p2);
     memcpy(p1, quad, sizeof(quad)); memcpy(p2, instData, sizeof(instData));
 
     // Render target 64x64 R8G8B8A8_UNORM
@@ -197,12 +202,15 @@ int main(void) {
     am.allocationSize=imr2.size; am.memoryTypeIndex=pick_mem(imr2.memoryTypeBits,3);
     VkDeviceMemory indM; p_vkAllocateMemory(dev,&am,NULL,&indM); p_vkBindBufferMemory(dev,indB,indM,0);
     uint32_t *ip=NULL; p_vkMapMemory(dev,indM,0,256,0,(void**)&ip);
-    ip[0]=6; ip[1]=4; ip[2]=0; ip[3]=0; ip[4]=0; // VkDrawIndirectCommand {vertexCount=6, instanceCount=4, firstVertex=0, firstInstance=0}
+    // Top half: vkCmdDrawIndirect {vertexCount=6, instanceCount=4, firstVertex=0, firstInstance=0}
+    ip[0]=6; ip[1]=4; ip[2]=0; ip[3]=0; ip[4]=0;
     uint32_t *idxs=(uint32_t*)((char*)ip+64); for(int i=0;i<6;i++) idxs[i]=i; // indices at byte 64
-    p_vkCmdDrawIndirect(cb, indB, 0, 1, 20); // drawCount=1 stride=20 via drawIndirect
-    // Also issue indexed indirect in same render pass into a second region? One drawIndirect covers main check; do indexed indirect with indexOffset bind:
-    // bind index buffer at offset 64 then drawIndexedIndirect at byte offset 32 with second struct
-    ip[8]=6; ip[9]=4; ip[10]=0; ip[11]=0; ip[12]=0; // at byte 32: indexCount=6, instanceCount=4, firstIndex=0, vertexOffset=0, firstInstance=0
+    p_vkCmdDrawIndirect(cb, indB, 0, 1, 20);
+    // Bottom half: vkCmdDrawIndexedIndirect with NON-ZERO vertexOffset=6 and NON-ZERO firstInstance=1!
+    // VkDrawIndexedIndirectCommand = {indexCount=6, instanceCount=2, firstIndex=0, vertexOffset=6, firstInstance=1}
+    // With divisor=2 and firstInstance=1: both instances read E1 (x=0.0, green) and draw in bottom-center.
+    // (If shader mistakenly read word+3 (vertexOffset=6) as firstInstance, bottom-center would be black/wrong!)
+    ip[8]=6; ip[9]=2; ip[10]=0; ip[11]=6; ip[12]=1;
     PFN_vkCmdBindIndexBuffer fCBIndex = (PFN_vkCmdBindIndexBuffer)gdpa(dev, "vkCmdBindIndexBuffer");
     fCBIndex(cb, indB, 64, VK_INDEX_TYPE_UINT32);
     p_vkCmdDrawIndexedIndirect(cb, indB, 32, 1, 20);
@@ -223,13 +231,22 @@ int main(void) {
     printf("submit r=%d fence wait=%d\n", r, wr);
 
     volatile unsigned char *px = NULL; p_vkMapMemory(dev, rmem, 0, 64*64*4, 0, (void**)&px);
-    unsigned char *pLeft = &px[(32*64 + 12)*4];   // x=-0.6 spot -> expect RED from E0
-    unsigned char *pMid  = &px[(32*64 + 32)*4];   // x=0.0 spot -> E1 green (div2) vs E2 blue (div1)
-    unsigned char *pRight= &px[(32*64 + 51)*4];   // x=+0.6 spot -> black background (div2, E3 not drawn) vs yellow (div1, E3 drawn)
-    printf("pixel left(x=12): (%u,%u,%u,%u) expect (255,0,0,255)\n", pLeft[0], pLeft[1], pLeft[2], pLeft[3]);
-    printf("pixel mid (x=32): (%u,%u,%u,%u) expect (0,255,0,255) [blue=(0,0,255) means divisor=1 wrong]\n", pMid[0], pMid[1], pMid[2], pMid[3]);
-    printf("pixel right(x=51):(%u,%u,%u,%u) expect (0,0,0,255) [yellow means divisor=1 wrong]\n", pRight[0], pRight[1], pRight[2], pRight[3]);
-    if (pLeft[0]==255 && pLeft[1]==0 && pMid[1]==255 && pMid[2]==0 && pRight[0]==0 && pRight[1]==0 && pRight[2]==0) {
+    // Top half (y=16, NDC y=-0.5): drawIndirect
+    unsigned char *tLeft  = &px[(16*64 + 12)*4]; // x=-0.6 -> RED (E0)
+    unsigned char *tMid   = &px[(16*64 + 32)*4]; // x=0.0  -> GREEN (E1, div2)
+    unsigned char *tRight = &px[(16*64 + 51)*4]; // x=+0.6 -> BLACK (E3 not drawn)
+    // Bottom half (y=48, NDC y=+0.5): drawIndexedIndirect (vertexOffset=6, firstInstance=1, instanceCount=2)
+    unsigned char *bLeft  = &px[(48*64 + 12)*4]; // x=-0.6 -> BLACK (E0 not drawn)
+    unsigned char *bMid   = &px[(48*64 + 32)*4]; // x=0.0  -> GREEN (E1, firstInstance=1, div2)
+    unsigned char *bRight = &px[(48*64 + 51)*4]; // x=+0.6 -> BLACK
+    printf("top left(12,16): (%u,%u,%u,%u) expect (255,0,0,255)\n", tLeft[0], tLeft[1], tLeft[2], tLeft[3]);
+    printf("top mid (32,16): (%u,%u,%u,%u) expect (0,255,0,255)\n", tMid[0], tMid[1], tMid[2], tMid[3]);
+    printf("top rgt (51,16): (%u,%u,%u,%u) expect (0,0,0,255)\n", tRight[0], tRight[1], tRight[2], tRight[3]);
+    printf("bot left(12,48): (%u,%u,%u,%u) expect (0,0,0,255)\n", bLeft[0], bLeft[1], bLeft[2], bLeft[3]);
+    printf("bot mid (32,48): (%u,%u,%u,%u) expect (0,255,0,255) [non-zero vertexOffset=6 firstInstance=1]\n", bMid[0], bMid[1], bMid[2], bMid[3]);
+    printf("bot rgt (51,48): (%u,%u,%u,%u) expect (0,0,0,255)\n", bRight[0], bRight[1], bRight[2], bRight[3]);
+    if (tLeft[0]==255 && tLeft[1]==0 && tMid[1]==255 && tMid[2]==0 && tRight[0]==0 && tRight[1]==0 && tRight[2]==0 &&
+        bLeft[0]==0 && bLeft[1]==0 && bMid[0]==0 && bMid[1]==255 && bMid[2]==0 && bRight[0]==0 && bRight[1]==0) {
         printf("DIVISOR_INDIRECT_GPU_TEST_PASSED\n");
         return 0;
     }

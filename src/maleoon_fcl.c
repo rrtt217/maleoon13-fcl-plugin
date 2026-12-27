@@ -671,41 +671,88 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_GetPhysicalDeviceImageFormatProperties
     return r;
 }
 
+static size_t known_img_pnext_size(VkStructureType st) {
+    switch (st) {
+        case VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO: return sizeof(VkImageFormatListCreateInfo);
+        case VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: return sizeof(VkExternalMemoryImageCreateInfo);
+        case VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO: return sizeof(VkImageStencilUsageCreateInfo);
+        case VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR: return sizeof(VkImageSwapchainCreateInfoKHR);
+        case VK_STRUCTURE_TYPE_DEDICATED_ALLOCATION_IMAGE_CREATE_INFO_NV: return sizeof(VkDedicatedAllocationImageCreateInfoNV);
+        default: return 0;
+    }
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateImage(VkDevice dev, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *out) {
     init_dev_funcs(dev);
     VkFormat sf = m13_subst_vk_format(ci->format);
     bool sub = (sf != ci->format) && (ci->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
-    if (!sub && !ci->pNext) return real_CreateImage(dev, ci, a, out);
+    // Never touch non-substituted images (keeps native SNORM textures and caller pNext intact)
+    if (!sub) return real_CreateImage(dev, ci, a, out);
 
     VkImageCreateInfo local = *ci;
-    local.format = sub ? sf : ci->format;
+    local.format = sf;
 
-    // Copy pNext chain for VkImageFormatListCreateInfo view formats
-    struct SmallChain { VkImageFormatListCreateInfo c; VkFormat fmts[32]; } ch[8];
-    memset(ch, 0, sizeof(ch));
-    int ns = 0; VkBaseInStructure *prevIn = NULL;
-    bool chainCopied = false;
-    for (const VkBaseInStructure *b = (const VkBaseInStructure*)ci->pNext; b && ns < 8; b = (const VkBaseInStructure*)b->pNext) {
+    // Locate VkImageFormatListCreateInfo if present; never mutate caller const pNext chain
+    const VkImageFormatListCreateInfo *targetFli = NULL;
+    for (const VkBaseInStructure *b = (const VkBaseInStructure*)ci->pNext; b; b = (const VkBaseInStructure*)b->pNext) {
         if (b->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
-            const VkImageFormatListCreateInfo *fli = (const VkImageFormatListCreateInfo*)b;
-            ch[ns].c = *fli;
-            if (fli->pViewFormats && fli->viewFormatCount <= 32) {
-                for (uint32_t f = 0; f < fli->viewFormatCount; f++) ch[ns].fmts[f] = m13_subst_vk_format(fli->pViewFormats[f]);
-                ch[ns].c.pViewFormats = ch[ns].fmts;
-            }
-            if (prevIn) prevIn->pNext = (const void*)&ch[ns].c; else local.pNext = &ch[ns].c;
-            prevIn = (VkBaseInStructure*)&ch[ns].c;
-            ns++; chainCopied = true;
-        } else {
-            if (prevIn) prevIn->pNext = (const void*)b; else local.pNext = (void*)b;
-            prevIn = (VkBaseInStructure*)b;
+            targetFli = (const VkImageFormatListCreateInfo*)b;
+            break;
         }
     }
-    if (prevIn) prevIn->pNext = NULL;
-    (void)chainCopied;
+
+    VkImageFormatListCreateInfo fliCopy;
+    VkFormat fmtsStack[32];
+    VkFormat *fmtsDyn = NULL;
+    void *prefixCopies[16];
+    int prefixCount = 0;
+
+    if (targetFli) {
+        fliCopy = *targetFli;
+        if (targetFli->pViewFormats && targetFli->viewFormatCount > 0) {
+            VkFormat *dstFmts = fmtsStack;
+            if (targetFli->viewFormatCount > 32) {
+                fmtsDyn = (VkFormat*)malloc(sizeof(VkFormat) * targetFli->viewFormatCount);
+                dstFmts = fmtsDyn;
+            }
+            for (uint32_t f = 0; f < targetFli->viewFormatCount; f++) {
+                dstFmts[f] = m13_subst_vk_format(targetFli->pViewFormats[f]);
+            }
+            fliCopy.pViewFormats = dstFmts;
+        }
+        if (ci->pNext == (const void*)targetFli) {
+            fliCopy.pNext = targetFli->pNext;
+            local.pNext = &fliCopy;
+        } else {
+            bool allKnown = true;
+            for (const VkBaseInStructure *b = (const VkBaseInStructure*)ci->pNext; b && b != (const VkBaseInStructure*)targetFli; b = (const VkBaseInStructure*)b->pNext) {
+                if (known_img_pnext_size(b->sType) == 0 || prefixCount >= 16) { allKnown = false; break; }
+            }
+            if (allKnown) {
+                VkBaseOutStructure *prev = NULL;
+                for (const VkBaseInStructure *b = (const VkBaseInStructure*)ci->pNext; b && b != (const VkBaseInStructure*)targetFli; b = (const VkBaseInStructure*)b->pNext) {
+                    size_t sz = known_img_pnext_size(b->sType);
+                    VkBaseOutStructure *cp = (VkBaseOutStructure*)malloc(sz);
+                    memcpy(cp, b, sz);
+                    cp->pNext = NULL;
+                    prefixCopies[prefixCount++] = cp;
+                    if (prev) prev->pNext = cp; else local.pNext = cp;
+                    prev = cp;
+                }
+                fliCopy.pNext = targetFli->pNext;
+                if (prev) prev->pNext = (VkBaseOutStructure*)&fliCopy;
+                else local.pNext = &fliCopy;
+            } else {
+                fliCopy.pNext = ci->pNext;
+                local.pNext = &fliCopy;
+            }
+        }
+    }
 
     VkResult r = real_CreateImage(dev, &local, a, out);
-    if (r == VK_SUCCESS && out && *out && sub) {
+    free(fmtsDyn);
+    for (int i = 0; i < prefixCount; i++) free(prefixCopies[i]);
+    if (r == VK_SUCCESS && out && *out) {
         add_sub_image(*out);
         __sync_fetch_and_add(&g_m13_stats[15], 1);
     }
@@ -895,7 +942,14 @@ static void dump_failed_compute(VkDevice dev, const VkComputePipelineCreateInfo 
 
     uint32_t *code = NULL; size_t bytes = 0;
     pthread_mutex_lock(&g_modLock);
-    for (ModRec *m = g_mods; m; m = m->next) if (m->mod == ci->stage.module) { code = m->code; bytes = m->bytes; break; }
+    for (ModRec *m = g_mods; m; m = m->next) {
+        if (m->mod == ci->stage.module && m->code && m->bytes > 0) {
+            bytes = m->bytes;
+            code = (uint32_t*)malloc(bytes);
+            if (code) memcpy(code, m->code, bytes);
+            break;
+        }
+    }
     pthread_mutex_unlock(&g_modLock);
 
     if (fd >= 0 && code) { ssize_t w = write(fd, code, bytes); (void)w; }
@@ -942,7 +996,7 @@ static void dump_failed_compute(VkDevice dev, const VkComputePipelineCreateInfo 
                 uint32_t bw = code[i + 2]; bool dup = false;
                 for (int k=0;k<nIW;k++) if (intWidths[k]==bw) dup=true;
                 if (!dup && nIW < 16) intWidths[nIW++] = bw;
-            } else if (op == 22 && wc >= 2) { // OpTypeFloat
+            } else if (op == 22 && wc >= 3) { // OpTypeFloat
                 uint32_t bw = code[i + 2]; bool dup = false;
                 for (int k=0;k<nFW;k++) if (fltWidths[k]==bw) dup=true;
                 if (!dup && nFW < 16) fltWidths[nFW++] = bw;
@@ -950,6 +1004,7 @@ static void dump_failed_compute(VkDevice dev, const VkComputePipelineCreateInfo 
             i += wc;
         }
     }
+    free(code);
 
     if (tf >= 0) {
         char buf[2048];
@@ -1033,8 +1088,37 @@ static size_t known_struct_size(VkStructureType st) {
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: return sizeof(VkPhysicalDeviceTimelineSemaphoreFeatures);
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES: return sizeof(VkPhysicalDeviceBufferDeviceAddressFeatures);
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: return sizeof(VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT);
-        default: return 224;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES: return sizeof(VkPhysicalDeviceSamplerYcbcrConversionFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: return sizeof(VkPhysicalDeviceMultiviewFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES: return sizeof(VkPhysicalDeviceUniformBufferStandardLayoutFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES: return sizeof(VkPhysicalDeviceScalarBlockLayoutFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES: return sizeof(VkPhysicalDeviceImagelessFramebufferFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES: return sizeof(VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES: return sizeof(VkPhysicalDeviceHostQueryResetFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES: return sizeof(VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES: return sizeof(VkPhysicalDeviceProtectedMemoryFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES: return sizeof(VkPhysicalDeviceShaderAtomicInt64Features);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES: return sizeof(VkPhysicalDeviceInlineUniformBlockFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES: return sizeof(VkPhysicalDevicePrivateDataFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES: return sizeof(VkPhysicalDevicePipelineCreationCacheControlFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES: return sizeof(VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: return sizeof(VkPhysicalDeviceSubgroupSizeControlFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES: return sizeof(VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT: return sizeof(VkPhysicalDeviceRobustness2FeaturesEXT);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT: return sizeof(VkPhysicalDeviceExtendedDynamicStateFeaturesEXT);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT: return sizeof(VkPhysicalDeviceExtendedDynamicState2FeaturesEXT);
+        default: return 0;
     }
+}
+
+static bool dev_pnext_needs_rewrite(VkStructureType st) {
+    return st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 ||
+           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES ||
+           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES ||
+           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR ||
+           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR ||
+           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES ||
+           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out) {
@@ -1062,41 +1146,79 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDevice(VkPhysicalDevice pd, cons
         local.pEnabledFeatures = &localPf;
     }
 
+    // Find the last node in ci->pNext that requires modification or stripping; tail after it is linked zero-copy.
+    const VkBaseInStructure *lastMut = NULL;
+    for (const VkBaseInStructure *cur = (const VkBaseInStructure*)ci->pNext; cur; cur = (const VkBaseInStructure*)cur->pNext) {
+        if (dev_pnext_needs_rewrite(cur->sType)) lastMut = cur;
+    }
+
     struct ChainSlot slots[64];
     int ns = 0;
     VkBaseOutStructure *prev = NULL;
-    bool hasDynStruct = false;
-    for (const VkBaseInStructure *cur = (const VkBaseInStructure*)ci->pNext; cur && ns < 64; cur = (const VkBaseInStructure*)cur->pNext) {
-        size_t sz = known_struct_size(cur->sType);
-        if (sz > sizeof(slots[0].body) + 16) sz = sizeof(slots[0].body) + 16;
-        memcpy(&slots[ns], cur, sz);
-        slots[ns].sType = cur->sType;
-        slots[ns].pNext = NULL;
-        if (prev) prev->pNext = (void*)&slots[ns];
-        else local.pNext = (void*)&slots[ns];
-        prev = (VkBaseOutStructure*)&slots[ns];
-        ns++;
-    }
-    for (int i = 0; i < ns; i++) {
-        if (slots[i].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
-            ((VkPhysicalDeviceFeatures2*)&slots[i])->features.vertexPipelineStoresAndAtomics = VK_TRUE;
-        } else if (slots[i].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
-            ((VkPhysicalDeviceVulkan11Features*)&slots[i])->protectedMemory = VK_FALSE;
-        } else if (slots[i].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
-            VkPhysicalDeviceVulkan13Features *f = (VkPhysicalDeviceVulkan13Features*)&slots[i];
-            if (wantDyn) f->dynamicRendering = VK_TRUE;
-            if (wantM4) f->maintenance4 = VK_TRUE;
-        } else if (slots[i].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR) {
-            ((VkPhysicalDeviceDynamicRenderingFeaturesKHR*)&slots[i])->dynamicRendering = VK_TRUE;
-            hasDynStruct = true;
-        } else if (slots[i].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR) {
-            ((VkPhysicalDeviceMaintenance4FeaturesKHR*)&slots[i])->maintenance4 = VK_TRUE;
+    bool hasDynStruct = false, hasM4Struct = false, hasV13Struct = false;
+    if (lastMut) {
+        const VkBaseInStructure *tailAfter = NULL;
+        local.pNext = NULL;
+        for (const VkBaseInStructure *cur = (const VkBaseInStructure*)ci->pNext; cur && ns < 64; cur = (const VkBaseInStructure*)cur->pNext) {
+            if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT) {
+                // Strip emulated divisor feature struct so vendor driver does not reject it
+                if (cur == lastMut) { tailAfter = (const VkBaseInStructure*)cur->pNext; break; }
+                continue;
+            }
+            size_t sz = known_struct_size(cur->sType);
+            if (sz == 0) {
+                // Unknown struct before a mutable node: avoid out-of-bounds read by stopping rewrite here
+                if (prev) prev->pNext = (VkBaseOutStructure*)(uintptr_t)cur;
+                else local.pNext = cur;
+                tailAfter = NULL;
+                break;
+            }
+            if (sz > sizeof(slots[0])) sz = sizeof(slots[0]);
+            memcpy(&slots[ns], cur, sz);
+            slots[ns].sType = cur->sType;
+            slots[ns].pNext = NULL;
+
+            if (slots[ns].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+                ((VkPhysicalDeviceFeatures2*)&slots[ns])->features.vertexPipelineStoresAndAtomics = VK_TRUE;
+            } else if (slots[ns].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
+                ((VkPhysicalDeviceVulkan11Features*)&slots[ns])->protectedMemory = VK_FALSE;
+            } else if (slots[ns].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES) {
+                ((VkPhysicalDeviceProtectedMemoryFeatures*)&slots[ns])->protectedMemory = VK_FALSE;
+            } else if (slots[ns].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+                VkPhysicalDeviceVulkan13Features *f = (VkPhysicalDeviceVulkan13Features*)&slots[ns];
+                if (wantDyn) f->dynamicRendering = VK_TRUE;
+                if (wantM4) f->maintenance4 = VK_TRUE;
+                hasV13Struct = true;
+            } else if (slots[ns].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR) {
+                ((VkPhysicalDeviceDynamicRenderingFeaturesKHR*)&slots[ns])->dynamicRendering = VK_TRUE;
+                hasDynStruct = true;
+            } else if (slots[ns].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR) {
+                ((VkPhysicalDeviceMaintenance4FeaturesKHR*)&slots[ns])->maintenance4 = VK_TRUE;
+                hasM4Struct = true;
+            }
+
+            if (prev) prev->pNext = (VkBaseOutStructure*)&slots[ns];
+            else local.pNext = &slots[ns];
+            prev = (VkBaseOutStructure*)&slots[ns];
+            ns++;
+            if (cur == lastMut) { tailAfter = (const VkBaseInStructure*)cur->pNext; break; }
+        }
+        if (tailAfter) {
+            if (prev) prev->pNext = (VkBaseOutStructure*)(uintptr_t)tailAfter;
+            else local.pNext = tailAfter;
         }
     }
+
+    // Prepend extra feature structs if needed (zero-copy with respect to existing tail)
     VkPhysicalDeviceDynamicRenderingFeaturesKHR dynExtra = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR, NULL, VK_TRUE };
-    if (wantDyn && !hasDynStruct) {
-        if (prev) prev->pNext = (void*)&dynExtra;
-        else local.pNext = &dynExtra;
+    if (wantDyn && !hasDynStruct && !hasV13Struct) {
+        dynExtra.pNext = (void*)(uintptr_t)local.pNext;
+        local.pNext = &dynExtra;
+    }
+    VkPhysicalDeviceMaintenance4FeaturesKHR m4Extra = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR, NULL, VK_TRUE };
+    if (wantM4 && !hasM4Struct && !hasV13Struct) {
+        m4Extra.pNext = (void*)(uintptr_t)local.pNext;
+        local.pNext = &m4Extra;
     }
 
     PFN_vkCreateDevice fn = (PFN_vkCreateDevice)real_gipa((VkInstance)g_real_inst, "vkCreateDevice");
@@ -1134,26 +1256,26 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetDeviceProcAddr(VkDevice d
     if (!strcmp(name, "vkCreateDescriptorSetLayout")) return (PFN_vkVoidFunction)m13_CreateDescriptorSetLayout;
     if (!strcmp(name, "vkDestroyDescriptorSetLayout")) return (PFN_vkVoidFunction)m13_DestroyDescriptorSetLayout;
     if (!strcmp(name, "vkGetDescriptorSetLayoutSupport") || !strcmp(name, "vkGetDescriptorSetLayoutSupportKHR")) return (PFN_vkVoidFunction)m13_GetDescriptorSetLayoutSupport;
-    if (!strcmp(name, "vkCreatePipelineLayout")) return (PFN_vkCreatePipelineLayout)m13_CreatePipelineLayout;
-    if (!strcmp(name, "vkDestroyPipelineLayout")) return (PFN_vkDestroyPipelineLayout)m13_DestroyPipelineLayout;
+    if (!strcmp(name, "vkCreatePipelineLayout")) return (PFN_vkVoidFunction)m13_CreatePipelineLayout;
+    if (!strcmp(name, "vkDestroyPipelineLayout")) return (PFN_vkVoidFunction)m13_DestroyPipelineLayout;
     if (!strcmp(name, "vkCmdPushDescriptorSetKHR")) return (PFN_vkVoidFunction)m13_CmdPushDescriptorSetKHR;
     if (!strcmp(name, "vkCmdBindDescriptorSets")) return (PFN_vkVoidFunction)m13_CmdBindDescriptorSets;
-    if (!strcmp(name, "vkAllocateCommandBuffers")) return (PFN_vkAllocateCommandBuffers)m13_AllocateCommandBuffers;
-    if (!strcmp(name, "vkFreeCommandBuffers")) return (PFN_vkFreeCommandBuffers)m13_FreeCommandBuffers;
-    if (!strcmp(name, "vkBeginCommandBuffer")) return (PFN_vkBeginCommandBuffer)m13_BeginCommandBuffer;
-    if (!strcmp(name, "vkResetCommandBuffer")) return (PFN_vkResetCommandBuffer)m13_ResetCommandBuffer;
-    if (!strcmp(name, "vkResetCommandPool")) return (PFN_vkResetCommandPool)m13_ResetCommandPool;
+    if (!strcmp(name, "vkAllocateCommandBuffers")) return (PFN_vkVoidFunction)m13_AllocateCommandBuffers;
+    if (!strcmp(name, "vkFreeCommandBuffers")) return (PFN_vkVoidFunction)m13_FreeCommandBuffers;
+    if (!strcmp(name, "vkBeginCommandBuffer")) return (PFN_vkVoidFunction)m13_BeginCommandBuffer;
+    if (!strcmp(name, "vkResetCommandBuffer")) return (PFN_vkVoidFunction)m13_ResetCommandBuffer;
+    if (!strcmp(name, "vkResetCommandPool")) return (PFN_vkVoidFunction)m13_ResetCommandPool;
     if (!strcmp(name, "vkEndCommandBuffer")) return (PFN_vkVoidFunction)m13_EndCommandBuffer;
-    if (!strcmp(name, "vkDestroyCommandPool")) return (PFN_vkDestroyCommandPool)m13_DestroyCommandPool;
-    if (!strcmp(name, "vkDestroyDevice")) return (PFN_vkDestroyDevice)m13_DestroyDevice;
-    if (!strcmp(name, "vkCreateImage")) return (PFN_vkCreateImage)m13_CreateImage;
-    if (!strcmp(name, "vkDestroyImage")) return (PFN_vkDestroyImage)m13_DestroyImage;
-    if (!strcmp(name, "vkCreateImageView")) return (PFN_vkCreateImageView)m13_CreateImageView;
-    if (!strcmp(name, "vkCreateRenderPass")) return (PFN_vkCreateRenderPass)m13_CreateRenderPass;
+    if (!strcmp(name, "vkDestroyCommandPool")) return (PFN_vkVoidFunction)m13_DestroyCommandPool;
+    if (!strcmp(name, "vkDestroyDevice")) return (PFN_vkVoidFunction)m13_DestroyDevice;
+    if (!strcmp(name, "vkCreateImage")) return (PFN_vkVoidFunction)m13_CreateImage;
+    if (!strcmp(name, "vkDestroyImage")) return (PFN_vkVoidFunction)m13_DestroyImage;
+    if (!strcmp(name, "vkCreateImageView")) return (PFN_vkVoidFunction)m13_CreateImageView;
+    if (!strcmp(name, "vkCreateRenderPass")) return (PFN_vkVoidFunction)m13_CreateRenderPass;
     if (!strcmp(name, "vkCreateRenderPass2") || !strcmp(name, "vkCreateRenderPass2KHR")) return (PFN_vkVoidFunction)m13_CreateRenderPass2;
-    if (!strcmp(name, "vkCreateShaderModule")) return (PFN_vkCreateShaderModule)m13_CreateShaderModule;
-    if (!strcmp(name, "vkDestroyShaderModule")) return (PFN_vkDestroyShaderModule)m13_DestroyShaderModule;
-    if (!strcmp(name, "vkCreateComputePipelines")) return (PFN_vkCreateComputePipelines)m13_CreateComputePipelines;
+    if (!strcmp(name, "vkCreateShaderModule")) return (PFN_vkVoidFunction)m13_CreateShaderModule;
+    if (!strcmp(name, "vkDestroyShaderModule")) return (PFN_vkVoidFunction)m13_DestroyShaderModule;
+    if (!strcmp(name, "vkCreateComputePipelines")) return (PFN_vkVoidFunction)m13_CreateComputePipelines;
     PFN_vkVoidFunction dp = div_GetDeviceProcAddr(dev, name);
     if (dp) return dp;
 
@@ -1223,7 +1345,7 @@ static void ensure_loaded(void) {
         const char *pre[] = {
             "libc_secshared.so", "libz.so", "liblog.so", "libion.so",
             "libcutils.so", "libnativewindow.so", "libutilscallstack.so",
-            "libbishenggpucompiler_v200.so", NULL
+            "libsync.so", "libbishenggpucompiler_v200.so", NULL
         };
         for (int i = 0; pre[i]; i++) {
             snprintf(path, sizeof(path), "%s/%s", dir, pre[i]);
@@ -1258,7 +1380,13 @@ static void ensure_loaded(void) {
                     mprotect(pg1, ps, PROT_READ|PROT_EXEC);
                     mprotect(pg2, ps, PROT_READ|PROT_EXEC);
                     log_msg("[m13] vertexPipelineStoresAndAtomics validator unlocked (in-memory)\n");
+                } else {
+                    log_msg("[m13] WARNING: mprotect failed when patching vertexPipelineStoresAndAtomics validator\n");
                 }
+            } else {
+                char wb[160];
+                int wn = snprintf(wb, sizeof(wb), "[m13] WARNING: vendor validator opcode mismatch (b1=0x%08x b2=0x%08x), patch skipped\n", *b1, *b2);
+                write(2, wb, wn);
             }
         }
     }
