@@ -20,6 +20,7 @@ static pthread_mutex_t g_dlock = PTHREAD_MUTEX_INITIALIZER;
 
 typedef struct DivRule { uint32_t binding; uint32_t divisor; uint32_t stride; } DivRule;
 typedef struct PipeDiv {
+    VkDevice dev;
     VkPipeline pipe;
     int ruleCount;
     DivRule rules[MAX_DIV_RULES];
@@ -34,15 +35,22 @@ typedef struct ScratchBlock {
     struct ScratchBlock *next;
 } ScratchBlock;
 
+typedef struct CbBlock {
+    ScratchBlock *b;
+    VkDeviceSize used;
+    struct CbBlock *next;
+} CbBlock;
+
 typedef struct AllocExpSet { VkDescriptorSet set; struct AllocExpSet *next; } AllocExpSet;
 
 typedef struct DivCb {
     VkCommandBuffer cb;
     VkDevice dev;
+    VkCommandPool pool;
     VkCommandBuffer expCb;
     bool expBegun, expEnded;
     int expTaskCount;
-    ScratchBlock *blocks;
+    CbBlock *blocks;
     VkBuffer boundBufs[32];
     VkDeviceSize boundOffs[32];
     VkPipeline curPipe;
@@ -215,19 +223,29 @@ static bool ensure_div_pipeline(VkDevice dev, DevDiv *dd) {
     return true;
 }
 
-// Cleaner per-CB slice allocator using cursor field stored alongside block in a small list:
-typedef struct CbBlock { ScratchBlock *b; VkDeviceSize used; struct CbBlock *next; } CbBlock;
-
-static CbBlock *get_cb_block_list(DivCb *dc) { return (CbBlock*)dc->blocks; }
-
 typedef struct SliceRes { VkBuffer buf; VkDeviceSize off; } SliceRes;
+
+static void free_div_cb_blocks(VkDevice dev, DivCb *dc) {
+    load_dev_procs(dev);
+    CbBlock *cb = dc->blocks;
+    dc->blocks = NULL;
+    while (cb) {
+        CbBlock *nx = cb->next;
+        if (cb->b) {
+            if (cb->b->buf && r_dbuf) r_dbuf(dev, cb->b->buf, NULL);
+            if (cb->b->mem && r_fm) r_fm(dev, cb->b->mem, NULL);
+            free(cb->b);
+        }
+        free(cb);
+        cb = nx;
+    }
+}
 
 static SliceRes slice_for_draw(VkDevice dev, DivCb *dc, DevDiv *dd, VkDeviceSize bytes) {
     SliceRes res = { VK_NULL_HANDLE, 0 };
     load_dev_procs(dev);
     VkDeviceSize need = (bytes + 255) & ~(VkDeviceSize)255;
-    CbBlock *cbbs = (CbBlock*)dc->blocks;
-    for (CbBlock *cb = cbbs; cb; cb = cb->next) {
+    for (CbBlock *cb = dc->blocks; cb; cb = cb->next) {
         if (cb->b->size - cb->used >= need) {
             res.buf = cb->b->buf; res.off = cb->used; cb->used += need; return res;
         }
@@ -250,7 +268,7 @@ static SliceRes slice_for_draw(VkDevice dev, DivCb *dc, DevDiv *dd, VkDeviceSize
     b->size = sz;
     CbBlock *cb = (CbBlock*)calloc(1, sizeof(CbBlock));
     cb->b = b; cb->used = need;
-    cb->next = (CbBlock*)dc->blocks; dc->blocks = (ScratchBlock*)cb;
+    cb->next = dc->blocks; dc->blocks = cb;
     res.buf = b->buf; res.off = 0;
     return res;
 }
@@ -292,8 +310,7 @@ static void reset_div_cb_expansion(DivCb *dc) {
         if (r_rcb) r_rcb(dc->expCb, 0);
     }
     dc->expBegun = false; dc->expEnded = false; dc->expTaskCount = 0;
-    // reset slice cursors (blocks kept allocated so re-submits without reset remain valid? Resetting cursors on CB reset is fine since GPU done)
-    for (CbBlock *cb = (CbBlock*)dc->blocks; cb; cb = cb->next) cb->used = 0;
+    for (CbBlock *cb = dc->blocks; cb; cb = cb->next) cb->used = 0;
 }
 
 struct ChainSlotG {
@@ -445,6 +462,7 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
             for (uint32_t i = 0; i < n; i++) {
                 if (!hasDiv[i] || !out[i]) continue;
                 PipeDiv *pd = (PipeDiv*)calloc(1, sizeof(PipeDiv));
+                pd->dev = dev;
                 pd->pipe = out[i];
                 const VkVertexInputBindingDescription *bds = cis[i].pVertexInputState ? cis[i].pVertexInputState->pVertexBindingDescriptions : NULL;
                 uint32_t bdCount = cis[i].pVertexInputState ? cis[i].pVertexInputState->vertexBindingDescriptionCount : 0;
@@ -698,11 +716,12 @@ void div_CmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSiz
     record_indirect_draw(cb, buffer, offset, drawCount, stride, true);
 }
 
-void div_on_allocate_cbs(VkDevice dev, const VkCommandBuffer *cbs, uint32_t count) {
+void div_on_allocate_cbs(VkDevice dev, VkCommandPool pool, const VkCommandBuffer *cbs, uint32_t count) {
     load_dev_procs(dev);
     for (uint32_t i = 0; i < count; i++) {
         DivCb *dc = ensure_dcb(cbs[i], dev);
         dc->dev = dev;
+        dc->pool = pool;
     }
 }
 
@@ -718,25 +737,130 @@ void div_on_end_cb(VkCommandBuffer cb) {
         dc->expEnded = true;
     }
 }
+
+static void destroy_div_cb_node(DivCb *t) {
+    if (!t) return;
+    reset_div_cb_expansion(t);
+    free_div_cb_blocks(t->dev, t);
+    DevDiv *dd = get_ddev(t->dev, false);
+    if (dd && t->expCb && dd->cmdPool && r_fcb) r_fcb(t->dev, dd->cmdPool, 1, &t->expCb);
+    free(t);
+}
+
 void div_on_free_cbs(VkDevice dev, const VkCommandBuffer *cbs, uint32_t count) {
     load_dev_procs(dev);
     for (uint32_t i = 0; i < count; i++) {
+        DivCb *removed = NULL;
         pthread_mutex_lock(&g_dlock);
         DivCb **pp = &g_dcbs;
         while (*pp) {
             if ((*pp)->cb == cbs[i]) {
-                DivCb *t = *pp; *pp = t->next;
-                pthread_mutex_unlock(&g_dlock);
-                reset_div_cb_expansion(t);
-                DevDiv *dd = get_ddev(t->dev, false);
-                if (dd && t->expCb && r_fcb) r_fcb(t->dev, dd->cmdPool, 1, &t->expCb);
-                free(t);
-                pthread_mutex_lock(&g_dlock);
+                removed = *pp; *pp = removed->next;
                 break;
             }
             pp = &(*pp)->next;
         }
         pthread_mutex_unlock(&g_dlock);
+        destroy_div_cb_node(removed);
+    }
+}
+
+void div_on_reset_command_pool(VkDevice dev, VkCommandPool pool) {
+    load_dev_procs(dev);
+    // Collect matching CBs under lock, then reset expansions
+    DivCb *matches[256];
+    int nm = 0;
+    pthread_mutex_lock(&g_dlock);
+    for (DivCb *d = g_dcbs; d; d = d->next) {
+        if (d->dev == dev && d->pool == pool && nm < 256) matches[nm++] = d;
+    }
+    pthread_mutex_unlock(&g_dlock);
+    for (int i = 0; i < nm; i++) {
+        if (matches[i]->expCb || matches[i]->expSets || matches[i]->blocks) {
+            reset_div_cb_expansion(matches[i]);
+        }
+    }
+}
+
+void div_on_destroy_command_pool(VkDevice dev, VkCommandPool pool) {
+    load_dev_procs(dev);
+    DivCb *deadList = NULL;
+    pthread_mutex_lock(&g_dlock);
+    DivCb **pp = &g_dcbs;
+    while (*pp) {
+        if ((*pp)->dev == dev && (*pp)->pool == pool) {
+            DivCb *t = *pp; *pp = t->next;
+            t->next = deadList; deadList = t;
+        } else {
+            pp = &(*pp)->next;
+        }
+    }
+    pthread_mutex_unlock(&g_dlock);
+    while (deadList) {
+        DivCb *nx = deadList->next;
+        destroy_div_cb_node(deadList);
+        deadList = nx;
+    }
+}
+
+void div_on_destroy_device(VkDevice dev) {
+    load_dev_procs(dev);
+    DivCb *deadCbs = NULL;
+    PipeDiv *deadPipes = NULL;
+    DevDiv *deadDev = NULL;
+
+    pthread_mutex_lock(&g_dlock);
+    DivCb **cp = &g_dcbs;
+    while (*cp) {
+        if ((*cp)->dev == dev) {
+            DivCb *t = *cp; *cp = t->next;
+            t->next = deadCbs; deadCbs = t;
+        } else {
+            cp = &(*cp)->next;
+        }
+    }
+    PipeDiv **pp = &g_pipes;
+    while (*pp) {
+        if ((*pp)->dev == dev) {
+            PipeDiv *t = *pp; *pp = t->next;
+            t->next = deadPipes; deadPipes = t;
+        } else {
+            pp = &(*pp)->next;
+        }
+    }
+    DevDiv **dp = &g_ddevs;
+    while (*dp) {
+        if ((*dp)->dev == dev) {
+            deadDev = *dp; *dp = deadDev->next;
+            break;
+        } else {
+            dp = &(*dp)->next;
+        }
+    }
+    pthread_mutex_unlock(&g_dlock);
+
+    while (deadCbs) {
+        DivCb *nx = deadCbs->next;
+        // Free scratch blocks and CPU tracking; expCb/expSets will be destroyed with cmdPool/descPool below
+        AllocExpSet *s = deadCbs->expSets;
+        while (s) { AllocExpSet *snx = s->next; free(s); s = snx; }
+        free_div_cb_blocks(dev, deadCbs);
+        free(deadCbs);
+        deadCbs = nx;
+    }
+    while (deadPipes) {
+        PipeDiv *nx = deadPipes->next;
+        free(deadPipes);
+        deadPipes = nx;
+    }
+    if (deadDev) {
+        if (deadDev->pipe && r_dp2) r_dp2(dev, deadDev->pipe, NULL);
+        if (deadDev->pl && r_dpl) r_dpl(dev, deadDev->pl, NULL);
+        if (deadDev->dsl && r_ddsl) r_ddsl(dev, deadDev->dsl, NULL);
+        if (deadDev->mod && r_dsm) r_dsm(dev, deadDev->mod, NULL);
+        if (deadDev->cmdPool && r_dcmdp) r_dcmdp(dev, deadDev->cmdPool, NULL);
+        if (deadDev->descPool && r_ddp) r_ddp(dev, deadDev->descPool, NULL);
+        free(deadDev);
     }
 }
 

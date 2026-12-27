@@ -156,6 +156,7 @@ typedef struct PushPoolNode {
 } PushPoolNode;
 
 typedef struct LayoutRec {
+    VkDevice dev;
     VkDescriptorSetLayout layout;
     bool isPush;
     uint32_t bindingCount;
@@ -164,6 +165,7 @@ typedef struct LayoutRec {
 } LayoutRec;
 
 typedef struct PipeLayoutRec {
+    VkDevice dev;
     VkPipelineLayout pl;
     uint32_t setCount;
     VkDescriptorSetLayout *layouts;
@@ -326,7 +328,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDescriptorSetLayout(VkDevice dev
     if (r == VK_SUCCESS && out && *out && isPush) {
         pthread_mutex_lock(&g_lock);
         LayoutRec *rec = (LayoutRec*)calloc(1, sizeof(LayoutRec));
-        rec->layout = *out; rec->isPush = true;
+        rec->dev = dev; rec->layout = *out; rec->isPush = true;
         rec->bindingCount = ci->bindingCount;
         if (ci->bindingCount && ci->pBindings) {
             rec->binds = (VkDescriptorSetLayoutBinding*)calloc(ci->bindingCount, sizeof(VkDescriptorSetLayoutBinding));
@@ -365,7 +367,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreatePipelineLayout(VkDevice dev, con
     if (r == VK_SUCCESS && out && *out) {
         pthread_mutex_lock(&g_lock);
         PipeLayoutRec *pr = (PipeLayoutRec*)calloc(1, sizeof(PipeLayoutRec));
-        pr->pl = *out; pr->setCount = ci->setLayoutCount;
+        pr->dev = dev; pr->pl = *out; pr->setCount = ci->setLayoutCount;
         pr->layouts = (VkDescriptorSetLayout*)calloc(pr->setCount + 1, sizeof(VkDescriptorSetLayout));
         for (uint32_t i = 0; i < pr->setCount; i++) pr->layouts[i] = ci->pSetLayouts[i];
         pr->pcCount = ci->pushConstantRangeCount < 8 ? ci->pushConstantRangeCount : 8;
@@ -520,7 +522,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_AllocateCommandBuffers(VkDevice dev, c
             cs->pool = ai->commandPool;
         }
         pthread_mutex_unlock(&g_lock);
-        div_on_allocate_cbs(dev, cbs, ai->commandBufferCount);
+        div_on_allocate_cbs(dev, ai->commandPool, cbs, ai->commandBufferCount);
     }
     return r;
 }
@@ -564,37 +566,54 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_EndCommandBuffer(VkCommandBuffer cb) {
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL m13_ResetCommandPool(VkDevice dev, VkCommandPool pool, VkCommandPoolResetFlags flags) {
-    CbState *toClean[512]; int n = 0;
     pthread_mutex_lock(&g_lock);
-    for (CbState *p = g_cbs; p; p = p->next) if (p->pool == pool) { reset_cb_push_all(p); }
+    for (CbState *p = g_cbs; p; p = p->next) if (p->dev == dev && p->pool == pool) { reset_cb_push_all(p); }
     pthread_mutex_unlock(&g_lock);
-    (void)toClean; (void)n;
+    div_on_reset_command_pool(dev, pool);
     return real_ResetCommandPool ? real_ResetCommandPool(dev, pool, flags) : VK_ERROR_INITIALIZATION_FAILED;
 }
 
 static VKAPI_ATTR void VKAPI_CALL m13_DestroyCommandPool(VkDevice dev, VkCommandPool pool, const VkAllocationCallbacks *a) {
-    div_on_free_cbs(dev, NULL, 0);
+    div_on_destroy_command_pool(dev, pool);
     pthread_mutex_lock(&g_lock);
     CbState **pp = &g_cbs;
-    CbState *dead[256]; int nd = 0;
+    CbState *deadList = NULL;
     while (*pp) {
-        if ((*pp)->pool == pool) {
+        if ((*pp)->dev == dev && (*pp)->pool == pool) {
             CbState *tmp = *pp; *pp = tmp->next;
-            if (nd < 256) dead[nd++] = tmp; else { reset_cb_push_all(tmp); free(tmp); }
+            tmp->next = deadList; deadList = tmp;
         } else pp = &(*pp)->next;
     }
     pthread_mutex_unlock(&g_lock);
-    for (int i = 0; i < nd; i++) { reset_cb_push_all(dead[i]); free(dead[i]); }
+    while (deadList) {
+        CbState *nx = deadList->next;
+        reset_cb_push_all(deadList);
+        free(deadList);
+        deadList = nx;
+    }
     if (real_DestroyCommandPool) real_DestroyCommandPool(dev, pool, a);
 }
 
+static void cleanup_sub_images_for_device(VkDevice dev);
+static void cleanup_mods_for_device(VkDevice dev);
+
 static VKAPI_ATTR void VKAPI_CALL m13_DestroyDevice(VkDevice dev, const VkAllocationCallbacks *a) {
+    div_on_destroy_device(dev);
     pthread_mutex_lock(&g_lock);
     DevState **dp = &g_devs; DevState *ds = NULL;
     while (*dp) { if ((*dp)->dev == dev) { ds = *dp; *dp = (*dp)->next; break; } else dp = &(*dp)->next; }
     CbState **cp = &g_cbs;
     while (*cp) { if ((*cp)->dev == dev) { CbState *t = *cp; *cp = t->next; reset_cb_push_all(t); free(t); } else cp = &(*cp)->next; }
+    LayoutRec **lp = &g_layouts;
+    while (*lp) { if ((*lp)->dev == dev) { LayoutRec *t = *lp; *lp = t->next; free(t->binds); free(t); } else lp = &(*lp)->next; }
+    PipeLayoutRec **plp = &g_pls;
+    while (*plp) { if ((*plp)->dev == dev) { PipeLayoutRec *t = *plp; *plp = t->next; free(t->layouts); free(t); } else plp = &(*plp)->next; }
+    if (g_first_dev == dev) g_first_dev = g_devs ? g_devs->dev : NULL;
     pthread_mutex_unlock(&g_lock);
+
+    cleanup_sub_images_for_device(dev);
+    cleanup_mods_for_device(dev);
+
     if (ds) {
         for (PushPoolNode *pn = ds->pools; pn;) { PushPoolNode *nx = pn->next; if (real_DestroyDescriptorPool) real_DestroyDescriptorPool(dev, pn->pool, NULL); free(pn); pn = nx; }
         free(ds);
@@ -616,13 +635,13 @@ VkFormat m13_subst_vk_format(VkFormat f) {
     }
 }
 
-typedef struct SubImageNode { VkImage img; struct SubImageNode *next; } SubImageNode;
+typedef struct SubImageNode { VkDevice dev; VkImage img; struct SubImageNode *next; } SubImageNode;
 static SubImageNode *g_subImages = NULL;
 static pthread_mutex_t g_fmtLock = PTHREAD_MUTEX_INITIALIZER;
 
-static void add_sub_image(VkImage img) {
+static void add_sub_image(VkDevice dev, VkImage img) {
     SubImageNode *n = (SubImageNode*)malloc(sizeof(SubImageNode));
-    n->img = img;
+    n->dev = dev; n->img = img;
     pthread_mutex_lock(&g_fmtLock);
     n->next = g_subImages; g_subImages = n;
     pthread_mutex_unlock(&g_fmtLock);
@@ -643,6 +662,15 @@ static void del_sub_image(VkImage img) {
     }
     pthread_mutex_unlock(&g_fmtLock);
 }
+static void cleanup_sub_images_for_device(VkDevice dev) {
+    pthread_mutex_lock(&g_fmtLock);
+    SubImageNode **pp = &g_subImages;
+    while (*pp) {
+        if ((*pp)->dev == dev) { SubImageNode *t = *pp; *pp = t->next; free(t); }
+        else pp = &(*pp)->next;
+    }
+    pthread_mutex_unlock(&g_fmtLock);
+}
 
 static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceFormatProperties(VkPhysicalDevice pd, VkFormat format, VkFormatProperties *pProps) {
     PFN_vkGetPhysicalDeviceFormatProperties fn = (PFN_vkGetPhysicalDeviceFormatProperties)real_gipa((VkInstance)g_real_inst, "vkGetPhysicalDeviceFormatProperties");
@@ -655,13 +683,16 @@ static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceFormatProperties2(VkPhysi
 }
 static VKAPI_ATTR VkResult VKAPI_CALL m13_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice pd, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties *pOut) {
     PFN_vkGetPhysicalDeviceImageFormatProperties fn = (PFN_vkGetPhysicalDeviceImageFormatProperties)real_gipa((VkInstance)g_real_inst, "vkGetPhysicalDeviceImageFormatProperties");
-    return fn(pd, m13_subst_vk_format(format), type, tiling, usage, flags, pOut);
+    VkFormat qf = (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ? m13_subst_vk_format(format) : format;
+    return fn(pd, qf, type, tiling, usage, flags, pOut);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL m13_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice pd, const VkPhysicalDeviceImageFormatInfo2 *pIn, VkImageFormatProperties2 *pOut) {
     PFN_vkGetPhysicalDeviceImageFormatProperties2 fn = (PFN_vkGetPhysicalDeviceImageFormatProperties2)real_gipa((VkInstance)g_real_inst, "vkGetPhysicalDeviceImageFormatProperties2");
     if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
     VkPhysicalDeviceImageFormatInfo2 localIn = *pIn;
-    localIn.format = m13_subst_vk_format(pIn->format);
+    if (pIn->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) {
+        localIn.format = m13_subst_vk_format(pIn->format);
+    }
     VkImageFormatProperties2 localOut = *pOut;
     void *savedNext = pOut->pNext;
     localOut.pNext = savedNext;
@@ -753,7 +784,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateImage(VkDevice dev, const VkImag
     free(fmtsDyn);
     for (int i = 0; i < prefixCount; i++) free(prefixCopies[i]);
     if (r == VK_SUCCESS && out && *out) {
-        add_sub_image(*out);
+        add_sub_image(dev, *out);
         __sync_fetch_and_add(&g_m13_stats[15], 1);
     }
     return r;
@@ -893,6 +924,7 @@ static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceFeatures2(VkPhysicalDevic
 
 // --- Shader module SPIR-V tracking & compute pipeline failure capture ---
 typedef struct ModRec {
+    VkDevice dev;
     VkShaderModule mod;
     uint32_t *code;
     size_t bytes;
@@ -901,17 +933,50 @@ typedef struct ModRec {
 static ModRec *g_mods = NULL;
 static pthread_mutex_t g_modLock = PTHREAD_MUTEX_INITIALIZER;
 
+static bool spv_has_compute_entry(const uint32_t *code, size_t bytes) {
+    if (!code || bytes < 20 || (bytes & 3) != 0) return false;
+    if (code[0] != 0x07230203u) return false;
+    uint32_t nW = (uint32_t)(bytes / 4);
+    for (uint32_t i = 5; i < nW; ) {
+        uint32_t h = code[i];
+        uint32_t wc = h >> 16, op = h & 0xffffu;
+        if (wc == 0 || i + wc > nW) break;
+        if (op == 15 && wc >= 2) { // OpEntryPoint: word+1 is ExecutionModel (5 == GLCompute)
+            if (code[i + 1] == 5u) return true;
+        } else if (op == 54) { // OpFunction: entry points always precede function bodies
+            break;
+        }
+        i += wc;
+    }
+    return false;
+}
+
+static void cleanup_mods_for_device(VkDevice dev) {
+    pthread_mutex_lock(&g_modLock);
+    ModRec **pp = &g_mods;
+    while (*pp) {
+        if ((*pp)->dev == dev) { ModRec *t = *pp; *pp = t->next; free(t->code); free(t); }
+        else pp = &(*pp)->next;
+    }
+    pthread_mutex_unlock(&g_modLock);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateShaderModule(VkDevice dev, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *out) {
     init_dev_funcs(dev);
     VkResult r = real_CreateShaderModule(dev, ci, a, out);
-    if (r == VK_SUCCESS && out && *out && ci && ci->pCode && ci->codeSize > 0) {
+    // Only cache SPIR-V for compute shaders (reduces unified-memory footprint for large graphics shader packs)
+    if (r == VK_SUCCESS && out && *out && ci && ci->pCode && ci->codeSize > 0 && spv_has_compute_entry(ci->pCode, ci->codeSize)) {
         ModRec *m = (ModRec*)calloc(1, sizeof(ModRec));
-        m->mod = *out; m->bytes = ci->codeSize;
+        m->dev = dev; m->mod = *out; m->bytes = ci->codeSize;
         m->code = (uint32_t*)malloc(ci->codeSize);
-        memcpy(m->code, ci->pCode, ci->codeSize);
-        pthread_mutex_lock(&g_modLock);
-        m->next = g_mods; g_mods = m;
-        pthread_mutex_unlock(&g_modLock);
+        if (m->code) {
+            memcpy(m->code, ci->pCode, ci->codeSize);
+            pthread_mutex_lock(&g_modLock);
+            m->next = g_mods; g_mods = m;
+            pthread_mutex_unlock(&g_modLock);
+        } else {
+            free(m);
+        }
     }
     return r;
 }

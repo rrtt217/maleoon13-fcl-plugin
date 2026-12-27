@@ -66,6 +66,9 @@ int main(void) {
     GD(PFN_vkCreatePipelineLayout, vkCreatePipelineLayout); GD(PFN_vkCreateGraphicsPipelines, vkCreateGraphicsPipelines);
     GD(PFN_vkCmdBindPipeline, vkCmdBindPipeline); GD(PFN_vkCmdBindVertexBuffers, vkCmdBindVertexBuffers);
     GD(PFN_vkCmdDraw, vkCmdDraw); GD(PFN_vkCmdSetViewport, vkCmdSetViewport); GD(PFN_vkCmdSetScissor, vkCmdSetScissor);
+    GD(PFN_vkResetCommandPool, vkResetCommandPool); GD(PFN_vkDestroyCommandPool, vkDestroyCommandPool);
+    GD(PFN_vkResetFences, vkResetFences); GD(PFN_vkDestroyFence, vkDestroyFence);
+    GD(PFN_vkDestroyPipeline, vkDestroyPipeline); GD(PFN_vkDestroyDevice, vkDestroyDevice);
 
     // Quad vertex buffer (per-vertex)
     float quad[12] = { -0.15f,-0.3f, 0.15f,-0.3f, 0.15f,0.3f,  -0.15f,-0.3f, 0.15f,0.3f, -0.15f,0.3f };
@@ -215,10 +218,36 @@ int main(void) {
     printf("pixel left(x=12): (%u,%u,%u,%u) expect (255,0,0,255)\n", pLeft[0], pLeft[1], pLeft[2], pLeft[3]);
     printf("pixel mid (x=32): (%u,%u,%u,%u) expect (0,255,0,255) [blue=(0,0,255) means divisor=1 wrong]\n", pMid[0], pMid[1], pMid[2], pMid[3]);
     printf("pixel right(x=51):(%u,%u,%u,%u) expect (0,0,0,255) [yellow means divisor=1 wrong]\n", pRight[0], pRight[1], pRight[2], pRight[3]);
-    if (pLeft[0]==255 && pLeft[1]==0 && pMid[1]==255 && pMid[2]==0 && pRight[0]==0 && pRight[1]==0 && pRight[2]==0) {
-        printf("DIVISOR_GPU_TEST_PASSED\n");
-        return 0;
+    if (!(pLeft[0]==255 && pLeft[1]==0 && pMid[1]==255 && pMid[2]==0 && pRight[0]==0 && pRight[1]==0 && pRight[2]==0)) {
+        printf("DIVISOR_GPU_TEST_FAILED\n");
+        return 6;
     }
-    printf("DIVISOR_GPU_TEST_FAILED\n");
-    return 6;
+
+    // Lifecycle check: ResetCommandPool -> re-record divisor draw -> submit -> DestroyCommandPool -> DestroyDevice
+    p_vkResetFences(dev, 1, &f);
+    p_vkResetCommandPool(dev, pool, 0);
+    p_vkBeginCommandBuffer(cb, &cbi);
+    p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
+    fnBeginR(cb, &ri);
+    p_vkCmdSetViewport(cb, 0, 1, &vp); p_vkCmdSetScissor(cb, 0, 1, &sc);
+    p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    p_vkCmdBindVertexBuffers(cb, 0, 2, bufs, offs);
+    p_vkCmdDraw(cb, 6, 4, 0, 0);
+    fnEndR(cb);
+    p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &bar2);
+    p_vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &bic);
+    p_vkEndCommandBuffer(cb);
+    r = p_vkQueueSubmit(q, 1, &(VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO,NULL,0,NULL,NULL,1,&cb,0,NULL}, f);
+    wr = p_vkWaitForFences(dev, 1, &f, VK_TRUE, 5000000000ULL);
+    printf("after pool reset: submit r=%d fence wait=%d mid=(%u,%u,%u,%u)\n", r, wr, pMid[0], pMid[1], pMid[2], pMid[3]);
+    if (r != VK_SUCCESS || wr != VK_SUCCESS || !(pLeft[0]==255 && pMid[1]==255 && pMid[2]==0 && pRight[0]==0)) {
+        printf("DIVISOR_LIFECYCLE_TEST_FAILED\n");
+        return 7;
+    }
+    p_vkDestroyCommandPool(dev, pool, NULL);
+    p_vkDestroyFence(dev, f, NULL);
+    p_vkDestroyPipeline(dev, pipe, NULL);
+    p_vkDestroyDevice(dev, NULL);
+    printf("DIVISOR_GPU_TEST_PASSED\n");
+    return 0;
 }
