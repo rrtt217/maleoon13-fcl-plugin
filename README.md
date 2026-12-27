@@ -16,7 +16,7 @@ Maleoon 910 的原厂闭源驱动 `vulkan.hvgr_v200.so` 内部包含大量 Vulka
 | 功能 | 实现位置 | 说明 |
 |---|---|---|
 | HMI / GIPA / GDPA 拦截与系统扩展保留 | `src/maleoon_fcl.c` | 保留系统 `libvulkan.so` 的原生 `VK_KHR_swapchain`、`VK_KHR_android_surface` 等 loader 扩展 |
-| 解锁 `apiVersion 1.3.0` 与 9 项原厂隐藏扩展/特性 | `src/maleoon_fcl.c` | 解锁 `VK_KHR_dynamic_rendering`、`VK_KHR_copy_commands2`、`VK_KHR_maintenance4`、`VK_EXT_extended_dynamic_state`、`VK_EXT_extended_dynamic_state2`、`VK_EXT_private_data`、`VK_EXT_pipeline_creation_cache_control`、`VK_EXT_subgroup_size_control`、`VK_EXT_shader_demote_to_helper_invocation`、`VK_KHR_shader_terminate_invocation`、`VK_KHR_shader_integer_dot_product`、`VK_EXT_tooling_info`；修复 `Vulkan13Properties::maxBufferSize=0`；补全 KHR/EXT 别名映射 |
+| 解锁 `apiVersion 1.3.0` 与原厂隐藏扩展/特性 | `src/maleoon_fcl.c` | 解锁 `VK_KHR_dynamic_rendering`、`VK_KHR_copy_commands2`、`VK_KHR_maintenance4`、`VK_EXT_extended_dynamic_state`、`VK_EXT_extended_dynamic_state2`、`VK_EXT_private_data`、`VK_EXT_pipeline_creation_cache_control`、`VK_EXT_subgroup_size_control`、`VK_EXT_shader_demote_to_helper_invocation`、`VK_KHR_shader_terminate_invocation`、`VK_KHR_shader_integer_dot_product`、`VK_EXT_tooling_info`；修复 `Vulkan13Properties::maxBufferSize=0`；补全 KHR/EXT 别名映射 |
 | 华为原厂 `super_cache` 磁盘管线缓存 | `src/maleoon_fcl.c` | `vkCreateDevice` 后自动调用原厂 `vkSetDeviceCacheDirHUAWEI` 启用持久化管线缓存（优先 `<app_cache>/m13_vk_cache`，支持 `M13_SHADER_CACHE=0` 关闭或 `M13_SHADER_CACHE_DIR` 覆盖），大幅缩短二次启动与切换光影编译耗时 |
 | 零配置内置异步呈现防闪回（满帧率） | `src/async_present.c`、`src/maleoon_fcl.c` | 直接内置于 `libmaleoon_wrap.so`：跨命名空间自动探测 **SDL3（MC 26.3/26.4+，`SDL.window.android.window`）** 与 **GLFW（`pojav_environ->pojavWindow`）** 的 `ANativeWindow*`，零环境变量/零手动配置自动把 `ANativeWindow::queueBuffer` 移交独立后台 FIFO 线程 `poll(releaseFenceFd)` 完毕后再以 `NO_FENCE(-1)` 提交，消除华为 `latch_unsignaled=1` + `TextureView` 整帧闪回且保持 CPU/GPU 流水线并行（默认开启，可设 `M13_ASYNC_PRESENT=0` 关闭，或 `M13_SYNC_PRESENT=1` 切回同步兜底） |
 | 解锁 `vertexPipelineStoresAndAtomics` | `src/maleoon_fcl.c` (`ensure_loaded`) | 进程内 `mprotect` 将原厂驱动偏移 `0x2c6fec`、`0x2c7114` 两处 `cbnz` 改为 `NOP`（先校验机器码），并在特性查询/建 device 中上报 |
@@ -86,7 +86,7 @@ maleoon13-fcl-plugin/
 7. `test_comp_dump`：compute 批处理编译快速路径 + 混合批次失败回退转储。
 8. `test_vk13_ext`：新解锁的 Vulkan 1.3 扩展/特性（`maxBufferSize`、PrivateDataEXT、CacheControl、EDS1+2 动态剔除渲染）及 `HUAWEI super_cache` 跨 Device 磁盘缓存命中加速。
 9. `test_sync_present`：`vkQueueSignalReleaseImageANDROID` 同步兜底开关双向验证（默认透传 vendor fence，`M13_SYNC_PRESENT=1` 等待完成转 `NO_FENCE`）。
-10. `test_async_present`：隔离 `driverNs` 内 `libmaleoon_wrap.so` 自动跨命名空间发现 `pojav_environ->pojavWindow`、渲染线程非阻塞 `queueBuffer` 移交、后台 FIFO 保序 `NO_FENCE(-1)` 提交及 `vkDestroyDevice` 自动排空还原。
+10. `test_async_present`：隔离 `driverNs` 内 `libmaleoon_wrap.so` 自动跨命名空间发现 SDL3 / `pojav_environ` 窗口、渲染线程非阻塞 `queueBuffer` 移交、后台 FIFO 保序 `NO_FENCE(-1)` 提交及 `vkDestroyDevice` 自动排空还原。
 
 若要对**最终打包签名后的 APK 抽出的库**做闭环测试：
 ```sh
@@ -102,6 +102,5 @@ DRIVER_SO_DIR="$PWD/build/apk_extracted" ./tests/run_tests.sh
 - **MC 26.4+**：默认 `preferredGraphicsBackend: "default"` 即自动进入原生 Vulkan，且不启用 `push_descriptor` 与 `dynamic_rendering`（包装层模拟零触发）。
 - **MC 26.2–26.3**：把 `preferredGraphicsBackend` 设为 `"vulkan"`；Iris 需要的 `vertexPipelineStoresAndAtomics` 已由插件解锁。
 - 实测可在 26.4.1 原生 Vulkan 正常出画面的光影：**BSL v10.1.10、photon v1.4、MakeUp-UltraFast 9.6b、Nostalgia v5.1、Sundial-Lite v1.3.0**。
-- **硬件上限不支持伪造**：光追（无 RT 硬件调度）、FP64（无硬件 fp64）；`maxComputeSharedMemorySize = 32768`（32KB）。
-- **Iris Vulkan 后端自身的实验性**：部分重型 dev 版光影在 Iris 的 Vulkan 转换链上有语义兼容问题（可能编译通过但黑屏），属于 Iris 上游 Vulkan 后端范畴。
+- **硬件与原厂编译器边界**：不支持伪造硬件缺失的能力，包括光追（无 RT 硬件调度）、FP64（无硬件 fp64）、`logicOp`、`dualSrcBlend`、`shaderInt64`、`VK_EXT_shader_atomic_float`；`maxComputeSharedMemorySize = 32768`（32KB）。部分重型光影若依赖上述桌面端特性或超出毕昇编译器/硬件上限，可能出现编译失败或画面异常。
 - **统一内存压力**：GPU 显存与 JVM 堆共用系统内存，堆分配过大（>3.5GB）叠加超大光影编译峰值可能触发系统 LMK 杀进程。
