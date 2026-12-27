@@ -80,10 +80,19 @@ typedef struct DevDiv {
     struct DevDiv *next;
 } DevDiv;
 
-static PipeDiv *g_pipes = NULL;
-static DivCb *g_dcbs = NULL;
+#define DIV_BUCKETS 256u
+static inline uint32_t div_bucket(uint64_t h) {
+    h ^= h >> 17;
+    h *= 0xed5ad4bbULL;
+    return (uint32_t)((h ^ (h >> 11)) & (DIV_BUCKETS - 1u));
+}
+
+static PipeDiv *g_pipes[DIV_BUCKETS] = {0};
+static DivCb *g_dcbs[DIV_BUCKETS] = {0};
 static DevDiv *g_ddevs = NULL;
 static DivPoolRec *g_dpools = NULL;
+static volatile uint32_t g_divPipeCount = 0;
+static volatile uint32_t g_divExpPending = 0;
 
 static PFN_vkCreateGraphicsPipelines r_cgp;
 static PFN_vkDestroyPipeline r_dp;
@@ -311,9 +320,11 @@ static SliceRes slice_for_draw(VkDevice dev, DivCb *dc, DevDiv *dd, VkDeviceSize
 }
 
 static int copy_pipe_div_rules(VkPipeline p, DivRule *outRules) {
+    if (__atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) == 0) return 0;
+    uint32_t b = div_bucket((uint64_t)(uintptr_t)p);
     int cnt = 0;
     pthread_mutex_lock(&g_dlock);
-    for (PipeDiv *pd = g_pipes; pd; pd = pd->next) {
+    for (PipeDiv *pd = g_pipes[b]; pd; pd = pd->next) {
         if (pd->pipe == p) {
             cnt = pd->ruleCount;
             if (cnt > MAX_DIV_RULES) cnt = MAX_DIV_RULES;
@@ -326,9 +337,10 @@ static int copy_pipe_div_rules(VkPipeline p, DivRule *outRules) {
 }
 
 static DivCb *find_dcb(VkCommandBuffer cb) {
+    uint32_t b = div_bucket((uint64_t)(uintptr_t)cb);
     pthread_mutex_lock(&g_dlock);
     DivCb *found = NULL;
-    for (DivCb *d = g_dcbs; d; d = d->next) {
+    for (DivCb *d = g_dcbs[b]; d; d = d->next) {
         if (d->cb == cb) { found = d; break; }
     }
     pthread_mutex_unlock(&g_dlock);
@@ -336,8 +348,9 @@ static DivCb *find_dcb(VkCommandBuffer cb) {
 }
 
 static DivCb *ensure_dcb(VkCommandBuffer cb, VkDevice dev) {
+    uint32_t b = div_bucket((uint64_t)(uintptr_t)cb);
     pthread_mutex_lock(&g_dlock);
-    for (DivCb *d = g_dcbs; d; d = d->next) {
+    for (DivCb *d = g_dcbs[b]; d; d = d->next) {
         if (d->cb == cb) {
             if (!d->dev && dev) d->dev = dev;
             pthread_mutex_unlock(&g_dlock);
@@ -346,7 +359,7 @@ static DivCb *ensure_dcb(VkCommandBuffer cb, VkDevice dev) {
     }
     DivCb *d = (DivCb*)calloc(1, sizeof(DivCb));
     d->cb = cb; d->dev = dev;
-    d->next = g_dcbs; g_dcbs = d;
+    d->next = g_dcbs[b]; g_dcbs[b] = d;
     pthread_mutex_unlock(&g_dlock);
     return d;
 }
@@ -367,7 +380,11 @@ static void reset_div_cb_expansion(DivCb *dc) {
     } else {
         while (s) { AllocExpSet *nx = s->next; free(s); s = nx; }
     }
-    dc->expBegun = false; dc->expEnded = false; dc->expTaskCount = 0;
+    if (dc->expBegun) {
+        dc->expBegun = false;
+        __atomic_sub_fetch(&g_divExpPending, 1, __ATOMIC_RELEASE);
+    }
+    dc->expEnded = false; dc->expTaskCount = 0;
     for (CbBlock *cb = dc->blocks; cb; cb = cb->next) cb->used = 0;
 }
 
@@ -514,7 +531,7 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
     }
 
     VkResult r = r_cgp(dev, cache, n, (anyDiv || anyPipeFmt) ? localCis : cis, a, out);
-    if (r != VK_SUCCESS) __sync_fetch_and_add(&g_m13_stats[13], 1);
+    if (r < 0) __sync_fetch_and_add(&g_m13_stats[13], 1);
     if (anyDiv || anyPipeFmt) {
         if (r == VK_SUCCESS && out) {
             for (uint32_t i = 0; i < n; i++) {
@@ -535,8 +552,10 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
                     rl->binding = dd[k].binding; rl->divisor = dd[k].divisor; rl->stride = stride;
                 }
                 if (pd->ruleCount > 0) {
+                    uint32_t b = div_bucket((uint64_t)(uintptr_t)pd->pipe);
                     pthread_mutex_lock(&g_dlock);
-                    pd->next = g_pipes; g_pipes = pd;
+                    pd->next = g_pipes[b]; g_pipes[b] = pd;
+                    __atomic_add_fetch(&g_divPipeCount, 1, __ATOMIC_RELEASE);
                     pthread_mutex_unlock(&g_dlock);
                 } else free(pd);
             }
@@ -549,40 +568,50 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
 }
 
 void div_DestroyPipeline(VkDevice dev, VkPipeline p, const VkAllocationCallbacks *a) {
-    pthread_mutex_lock(&g_dlock);
-    PipeDiv **pp = &g_pipes;
-    while (*pp) {
-        if ((*pp)->pipe == p) { PipeDiv *t = *pp; *pp = t->next; free(t); break; }
-        pp = &(*pp)->next;
+    if (__atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) > 0) {
+        uint32_t b = div_bucket((uint64_t)(uintptr_t)p);
+        pthread_mutex_lock(&g_dlock);
+        PipeDiv **pp = &g_pipes[b];
+        while (*pp) {
+            if ((*pp)->pipe == p) {
+                PipeDiv *t = *pp; *pp = t->next; free(t);
+                __atomic_sub_fetch(&g_divPipeCount, 1, __ATOMIC_RELEASE);
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+        pthread_mutex_unlock(&g_dlock);
     }
-    pthread_mutex_unlock(&g_dlock);
     load_dev_procs(dev);
     if (r_dp) r_dp(dev, p, a);
 }
 
 void div_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
-    if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+    if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS && __atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) > 0) {
         DivCb *dc = find_dcb(cb);
-        if (dc) dc->curPipe = p; // all CBs that draw tracked via ensure below when draw called
+        if (dc) dc->curPipe = p;
         else { dc = ensure_dcb(cb, VK_NULL_HANDLE); dc->curPipe = p; }
     }
-    load_dev_procs(VK_NULL_HANDLE);
-    // r_cbp depends on device-agnostic real GDPA? vkCmdBindPipeline from real GDPA works on any command buffer of that device; ensure loaded using dc->dev
-    DivCb *dc = find_dcb(cb);
-    VkDevice dev = dc ? dc->dev : VK_NULL_HANDLE;
-    if (dev && !r_cbp) load_dev_procs(dev);
+    if (!r_cbp) {
+        VkDevice dev = get_any_ddev();
+        if (dev) load_dev_procs(dev);
+    }
     if (r_cbp) r_cbp(cb, bp, p);
 }
 
 void div_CmdBindVertexBuffers(VkCommandBuffer cb, uint32_t first, uint32_t count, const VkBuffer *bufs, const VkDeviceSize *offs) {
-    DivCb *dc = find_dcb(cb);
-    if (dc) {
-        for (uint32_t i = 0; i < count; i++) {
-            if (first + i < 32) { dc->boundBufs[first+i] = bufs[i]; dc->boundOffs[first+i] = offs[i]; }
+    if (__atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) > 0) {
+        DivCb *dc = find_dcb(cb);
+        if (dc) {
+            for (uint32_t i = 0; i < count; i++) {
+                if (first + i < 32) { dc->boundBufs[first+i] = bufs[i]; dc->boundOffs[first+i] = offs[i]; }
+            }
         }
     }
-    VkDevice dev = dc ? dc->dev : get_any_ddev();
-    if (dev && !r_cbvb) load_dev_procs(dev);
+    if (!r_cbvb) {
+        VkDevice dev = get_any_ddev();
+        if (dev) load_dev_procs(dev);
+    }
     if (r_cbvb) r_cbvb(cb, first, count, bufs, offs);
 }
 
@@ -670,12 +699,19 @@ static bool begin_exp_cb(VkDevice dev, DivCb *dc, DevDiv *dd) {
         VkCommandBufferBeginInfo ebi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         if (r_bcb(dc->expCb, &ebi) != VK_SUCCESS) { pthread_mutex_unlock(&dd->poolLock); return false; }
         dc->expBegun = true; dc->expEnded = false;
+        __atomic_add_fetch(&g_divExpPending, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&dd->poolLock);
     return true;
 }
 
 static void record_direct_draw(VkCommandBuffer cb, uint32_t instanceCount, uint32_t firstInstance, bool indexed, uint32_t indexCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t vertexCount, uint32_t firstVertex) {
+    if (__atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) == 0 && r_cd && r_cdi) {
+        __sync_fetch_and_add(&g_m13_stats[indexed ? 7 : 6], 1);
+        if (indexed) r_cdi(cb, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+        else r_cd(cb, vertexCount, instanceCount, firstVertex, firstInstance);
+        return;
+    }
     DivCb *dc = find_dcb(cb);
     VkDevice dev = dc ? dc->dev : get_any_ddev();
     if (dev) load_dev_procs(dev);
@@ -727,6 +763,12 @@ static void record_direct_draw(VkCommandBuffer cb, uint32_t instanceCount, uint3
 }
 
 static void record_indirect_draw(VkCommandBuffer cb, VkBuffer indBuf, VkDeviceSize indOffset, uint32_t drawCount, uint32_t stride, bool indexed) {
+    if (__atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) == 0 && r_cd_ind && r_cdi_ind) {
+        __sync_fetch_and_add(&g_m13_stats[indexed ? 9 : 8], 1);
+        if (indexed) r_cdi_ind(cb, indBuf, indOffset, drawCount, stride);
+        else r_cd_ind(cb, indBuf, indOffset, drawCount, stride);
+        return;
+    }
     DivCb *dc = find_dcb(cb);
     VkDevice dev = dc ? dc->dev : get_any_ddev();
     if (dev) load_dev_procs(dev);
@@ -810,10 +852,12 @@ void div_on_allocate_cbs(VkDevice dev, VkCommandPool pool, const VkCommandBuffer
 }
 
 void div_on_begin_cb(VkCommandBuffer cb) {
+    if (__atomic_load_n(&g_divExpPending, __ATOMIC_ACQUIRE) == 0 && __atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) == 0) return;
     DivCb *dc = find_dcb(cb);
     if (dc && (dc->expCb || dc->expSets || dc->blocks)) reset_div_cb_expansion(dc);
 }
 void div_on_end_cb(VkCommandBuffer cb) {
+    if (__atomic_load_n(&g_divExpPending, __ATOMIC_ACQUIRE) == 0) return;
     DivCb *dc = find_dcb(cb);
     if (dc && dc->expBegun && !dc->expEnded) {
         load_dev_procs(dc->dev);
@@ -841,9 +885,10 @@ static void destroy_div_cb_node(DivCb *t) {
 void div_on_free_cbs(VkDevice dev, const VkCommandBuffer *cbs, uint32_t count) {
     load_dev_procs(dev);
     for (uint32_t i = 0; i < count; i++) {
+        uint32_t b = div_bucket((uint64_t)(uintptr_t)cbs[i]);
         DivCb *removed = NULL;
         pthread_mutex_lock(&g_dlock);
-        DivCb **pp = &g_dcbs;
+        DivCb **pp = &g_dcbs[b];
         while (*pp) {
             if ((*pp)->cb == cbs[i]) {
                 removed = *pp; *pp = removed->next;
@@ -857,13 +902,15 @@ void div_on_free_cbs(VkDevice dev, const VkCommandBuffer *cbs, uint32_t count) {
 }
 
 void div_on_reset_command_pool(VkDevice dev, VkCommandPool pool) {
+    if (__atomic_load_n(&g_divExpPending, __ATOMIC_ACQUIRE) == 0 && __atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) == 0) return;
     load_dev_procs(dev);
-    // Collect matching CBs under lock, then reset expansions
     DivCb *matches[256];
     int nm = 0;
     pthread_mutex_lock(&g_dlock);
-    for (DivCb *d = g_dcbs; d; d = d->next) {
-        if (d->dev == dev && d->pool == pool && nm < 256) matches[nm++] = d;
+    for (uint32_t b = 0; b < DIV_BUCKETS; b++) {
+        for (DivCb *d = g_dcbs[b]; d; d = d->next) {
+            if (d->dev == dev && d->pool == pool && nm < 256) matches[nm++] = d;
+        }
     }
     pthread_mutex_unlock(&g_dlock);
     for (int i = 0; i < nm; i++) {
@@ -883,13 +930,15 @@ void div_on_destroy_command_pool(VkDevice dev, VkCommandPool pool) {
             DivPoolRec *t = *prp; *prp = t->next; free(t); break;
         } else prp = &(*prp)->next;
     }
-    DivCb **pp = &g_dcbs;
-    while (*pp) {
-        if ((*pp)->dev == dev && (*pp)->pool == pool) {
-            DivCb *t = *pp; *pp = t->next;
-            t->next = deadList; deadList = t;
-        } else {
-            pp = &(*pp)->next;
+    for (uint32_t b = 0; b < DIV_BUCKETS; b++) {
+        DivCb **pp = &g_dcbs[b];
+        while (*pp) {
+            if ((*pp)->dev == dev && (*pp)->pool == pool) {
+                DivCb *t = *pp; *pp = t->next;
+                t->next = deadList; deadList = t;
+            } else {
+                pp = &(*pp)->next;
+            }
         }
     }
     pthread_mutex_unlock(&g_dlock);
@@ -913,22 +962,25 @@ void div_on_destroy_device(VkDevice dev) {
             DivPoolRec *t = *prp; *prp = t->next; free(t);
         } else prp = &(*prp)->next;
     }
-    DivCb **cp = &g_dcbs;
-    while (*cp) {
-        if ((*cp)->dev == dev) {
-            DivCb *t = *cp; *cp = t->next;
-            t->next = deadCbs; deadCbs = t;
-        } else {
-            cp = &(*cp)->next;
+    for (uint32_t b = 0; b < DIV_BUCKETS; b++) {
+        DivCb **cp = &g_dcbs[b];
+        while (*cp) {
+            if ((*cp)->dev == dev) {
+                DivCb *t = *cp; *cp = t->next;
+                t->next = deadCbs; deadCbs = t;
+            } else {
+                cp = &(*cp)->next;
+            }
         }
-    }
-    PipeDiv **pp = &g_pipes;
-    while (*pp) {
-        if ((*pp)->dev == dev) {
-            PipeDiv *t = *pp; *pp = t->next;
-            t->next = deadPipes; deadPipes = t;
-        } else {
-            pp = &(*pp)->next;
+        PipeDiv **pp = &g_pipes[b];
+        while (*pp) {
+            if ((*pp)->dev == dev) {
+                PipeDiv *t = *pp; *pp = t->next;
+                t->next = deadPipes; deadPipes = t;
+                __atomic_sub_fetch(&g_divPipeCount, 1, __ATOMIC_RELEASE);
+            } else {
+                pp = &(*pp)->next;
+            }
         }
     }
     DevDiv **dp = &g_ddevs;
@@ -944,7 +996,7 @@ void div_on_destroy_device(VkDevice dev) {
 
     while (deadCbs) {
         DivCb *nx = deadCbs->next;
-        // Free scratch blocks and CPU tracking; expCb/expSets will be destroyed with cmdPool/descPool below
+        if (deadCbs->expBegun) __atomic_sub_fetch(&g_divExpPending, 1, __ATOMIC_RELEASE);
         AllocExpSet *s = deadCbs->expSets;
         while (s) { AllocExpSet *snx = s->next; free(s); s = snx; }
         free_div_cb_blocks(dev, deadCbs);
@@ -974,7 +1026,8 @@ VkResult div_QueueSubmit(VkQueue q, uint32_t count, const VkSubmitInfo *sis, VkF
         VkDevice dev = get_any_ddev();
         if (dev) load_dev_procs(dev);
     }
-    if (!r_qs || !sis || count == 0) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!r_qs) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!sis || count == 0 || __atomic_load_n(&g_divExpPending, __ATOMIC_ACQUIRE) == 0) return r_qs(q, count, sis, f);
     // check if any cb has recorded expCb
     bool any = false;
     uint32_t extraTotal = 0;
@@ -1014,7 +1067,8 @@ VkResult div_QueueSubmit2(VkQueue q, uint32_t count, const VkSubmitInfo2 *sis, V
         VkDevice dev = get_any_ddev();
         if (dev) load_dev_procs(dev);
     }
-    if (!r_qs2 || !sis || count == 0) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!r_qs2) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!sis || count == 0 || __atomic_load_n(&g_divExpPending, __ATOMIC_ACQUIRE) == 0) return r_qs2(q, count, sis, f);
     bool any = false;
     uint32_t extraTotal = 0;
     for (uint32_t s = 0; s < count; s++) {
