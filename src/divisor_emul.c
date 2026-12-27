@@ -674,14 +674,16 @@ static bool do_expansion_for_binding(VkDevice dev, DivCb *dc, DevDiv *dd, DivRul
         firstInstance, instanceCount, indOffBytes, indStrideWords, drawCount, maxDstElem,
         expMode, 0u
     };
-    r_dcbp(dc->expCb, VK_PIPELINE_BIND_POINT_COMPUTE, dd->pipe);
     r_dcbds(dc->expCb, VK_PIPELINE_BIND_POINT_COMPUTE, dd->pl, 0, 1, &eset, 0, NULL);
     r_dcpc(dc->expCb, dd->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 48, pc);
-    r_dcd(dc->expCb, 16, 1, 1); // 16*64=1024 threads, grid-stride inside shader handles any count
-
-    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
-    r_cpbar(dc->expCb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    // Dynamic workgroup count for direct draws (avoid spawning idle workgroups for small instance counts)
+    uint32_t groups = 16u;
+    if (!isIndirect) {
+        groups = (instanceCount + 63u) / 64u;
+        if (groups == 0u) groups = 1u;
+        if (groups > 16u) groups = 16u;
+    }
+    r_dcd(dc->expCb, groups, 1, 1);
 
     *outBindBuf = sr.buf;
     *outBindOff = sr.off;
@@ -698,6 +700,8 @@ static bool begin_exp_cb(VkDevice dev, DivCb *dc, DevDiv *dd) {
     if (!dc->expBegun) {
         VkCommandBufferBeginInfo ebi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         if (r_bcb(dc->expCb, &ebi) != VK_SUCCESS) { pthread_mutex_unlock(&dd->poolLock); return false; }
+        // Bind expansion compute pipeline once per companion CB
+        r_dcbp(dc->expCb, VK_PIPELINE_BIND_POINT_COMPUTE, dd->pipe);
         dc->expBegun = true; dc->expEnded = false;
         __atomic_add_fetch(&g_divExpPending, 1, __ATOMIC_RELEASE);
     }
@@ -863,6 +867,13 @@ void div_on_end_cb(VkCommandBuffer cb) {
         load_dev_procs(dc->dev);
         DevDiv *dd = get_ddev(dc->dev, false);
         if (dd) pthread_mutex_lock(&dd->poolLock);
+        // Single batched COMPUTE -> VERTEX_INPUT barrier covering all disjoint scratch slices
+        if (dc->expTaskCount > 0 && r_cpbar) {
+            VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+            r_cpbar(dc->expCb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        }
         r_ecb(dc->expCb);
         dc->expEnded = true;
         if (dd) pthread_mutex_unlock(&dd->poolLock);
