@@ -45,6 +45,7 @@ static PFN_vkAllocateCommandBuffers real_AllocateCommandBuffers;
 static PFN_vkFreeCommandBuffers real_FreeCommandBuffers;
 static PFN_vkBeginCommandBuffer real_BeginCommandBuffer;
 static PFN_vkResetCommandBuffer real_ResetCommandBuffer;
+static PFN_vkCreateCommandPool real_CreateCommandPool;
 static PFN_vkResetCommandPool real_ResetCommandPool;
 static PFN_vkDestroyCommandPool real_DestroyCommandPool;
 static PFN_vkGetDescriptorSetLayoutSupport real_GetDescriptorSetLayoutSupport;
@@ -79,6 +80,7 @@ static void init_dev_funcs(VkDevice dev) {
     real_FreeCommandBuffers = (PFN_vkFreeCommandBuffers)dev_proc(dev, "vkFreeCommandBuffers");
     real_BeginCommandBuffer = (PFN_vkBeginCommandBuffer)dev_proc(dev, "vkBeginCommandBuffer");
     real_ResetCommandBuffer = (PFN_vkResetCommandBuffer)dev_proc(dev, "vkResetCommandBuffer");
+    real_CreateCommandPool = (PFN_vkCreateCommandPool)dev_proc(dev, "vkCreateCommandPool");
     real_ResetCommandPool = (PFN_vkResetCommandPool)dev_proc(dev, "vkResetCommandPool");
     real_DestroyCommandPool = (PFN_vkDestroyCommandPool)dev_proc(dev, "vkDestroyCommandPool");
     real_GetDescriptorSetLayoutSupport = (PFN_vkGetDescriptorSetLayoutSupport)dev_proc(dev, "vkGetDescriptorSetLayoutSupport");
@@ -97,15 +99,18 @@ uint32_t g_m13_stats[24] = {0};
 static void inc_stat(int idx) { __sync_fetch_and_add(&g_m13_stats[idx], 1); }
 
 void m13_stat_tick(void) {
+    static pthread_mutex_t statLock = PTHREAD_MUTEX_INITIALIZER;
     static struct timespec last = {0, 0};
+    if (pthread_mutex_trylock(&statLock) != 0) return;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    if (last.tv_sec == 0) { last = now; return; }
+    if (last.tv_sec == 0) { last = now; pthread_mutex_unlock(&statLock); return; }
     long dt = now.tv_sec - last.tv_sec;
-    if (dt < 3) return;
+    if (dt < 3) { pthread_mutex_unlock(&statLock); return; }
     last = now;
     uint32_t v[16];
     for (int i = 0; i < 16; i++) v[i] = __sync_lock_test_and_set(&g_m13_stats[i], 0);
+    pthread_mutex_unlock(&statLock);
     time_t wt = time(NULL);
     struct tm tmv;
     localtime_r(&wt, &tmv);
@@ -455,10 +460,10 @@ static VKAPI_ATTR void VKAPI_CALL m13_CmdPushDescriptorSetKHR(VkCommandBuffer cb
     AllocSetNode *an = (AllocSetNode*)malloc(sizeof(AllocSetNode));
     an->pool = pool; an->set = realSet; an->next = cs->sets; cs->sets = an;
 
-    // Build emit array (deep-copied structs still point to cache bi/ii/bv which remain valid until next push/reset;
-    // vkUpdateDescriptorSets reads them synchronously before we return!)
+    // Build emit array using stack fast-path when small; update descriptor set while holding pool/cb consistency
     uint32_t capW = totalW + writeCount;
-    VkWriteDescriptorSet *emit = (VkWriteDescriptorSet*)malloc(sizeof(VkWriteDescriptorSet) * capW);
+    VkWriteDescriptorSet emitStack[32];
+    VkWriteDescriptorSet *emit = (capW <= 32) ? emitStack : (VkWriteDescriptorSet*)malloc(sizeof(VkWriteDescriptorSet) * capW);
     uint32_t k = 0;
     for (CachedWrite *w = pc->writes; w && k < totalW; w = w->next) {
         emit[k] = w->w;
@@ -470,6 +475,7 @@ static VKAPI_ATTR void VKAPI_CALL m13_CmdPushDescriptorSetKHR(VkCommandBuffer cb
             emit[k] = pWrites[i]; emit[k].dstSet = realSet; k++;
         }
     }
+    if (k > 0) real_UpdateDescriptorSets(dev, k, emit, 0, NULL);
     pthread_mutex_unlock(&g_lock);
 
     inc_stat(0);
@@ -477,8 +483,7 @@ static VKAPI_ATTR void VKAPI_CALL m13_CmdPushDescriptorSetKHR(VkCommandBuffer cb
     if (totalW > writeCount) __sync_fetch_and_add(&g_m13_stats[2], totalW - writeCount);
     m13_stat_tick();
 
-    if (k > 0) real_UpdateDescriptorSets(dev, k, emit, 0, NULL);
-    free(emit);
+    if (emit != emitStack) free(emit);
     real_CmdBindDescriptorSets(cb, bindPoint, pl, set, 1, &realSet, 0, NULL);
 }
 
@@ -565,6 +570,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_EndCommandBuffer(VkCommandBuffer cb) {
     return g_real_ecb ? g_real_ecb(cb) : VK_ERROR_INITIALIZATION_FAILED;
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateCommandPool(VkDevice dev, const VkCommandPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkCommandPool *out) {
+    init_dev_funcs(dev);
+    if (!real_CreateCommandPool) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = real_CreateCommandPool(dev, ci, a, out);
+    if (r == VK_SUCCESS && out && *out && ci) {
+        div_on_create_command_pool(dev, *out, ci->queueFamilyIndex);
+    }
+    return r;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL m13_ResetCommandPool(VkDevice dev, VkCommandPool pool, VkCommandPoolResetFlags flags) {
     pthread_mutex_lock(&g_lock);
     for (CbState *p = g_cbs; p; p = p->next) if (p->dev == dev && p->pool == pool) { reset_cb_push_all(p); }
@@ -577,20 +592,14 @@ static VKAPI_ATTR void VKAPI_CALL m13_DestroyCommandPool(VkDevice dev, VkCommand
     div_on_destroy_command_pool(dev, pool);
     pthread_mutex_lock(&g_lock);
     CbState **pp = &g_cbs;
-    CbState *deadList = NULL;
     while (*pp) {
         if ((*pp)->dev == dev && (*pp)->pool == pool) {
             CbState *tmp = *pp; *pp = tmp->next;
-            tmp->next = deadList; deadList = tmp;
+            reset_cb_push_all(tmp);
+            free(tmp);
         } else pp = &(*pp)->next;
     }
     pthread_mutex_unlock(&g_lock);
-    while (deadList) {
-        CbState *nx = deadList->next;
-        reset_cb_push_all(deadList);
-        free(deadList);
-        deadList = nx;
-    }
     if (real_DestroyCommandPool) real_DestroyCommandPool(dev, pool, a);
 }
 
@@ -1120,13 +1129,26 @@ static void dump_failed_compute(VkDevice dev, const VkComputePipelineCreateInfo 
 
 static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateComputePipelines(VkDevice dev, VkPipelineCache cache, uint32_t n, const VkComputePipelineCreateInfo *cis, const VkAllocationCallbacks *a, VkPipeline *out) {
     init_dev_funcs(dev);
-    if (!cis || !n) return real_CreateComputePipelines(dev, cache, n, cis, a, out);
-    VkResult firstErr = VK_SUCCESS;
+    if (!cis || !n || !out) return real_CreateComputePipelines(dev, cache, n, cis, a, out);
+    // Fast path: let vendor driver compile the entire batch in parallel
+    VkResult br = real_CreateComputePipelines(dev, cache, n, cis, a, out);
+    if (br == VK_SUCCESS) return VK_SUCCESS;
+
+    if (n == 1) {
+        out[0] = VK_NULL_HANDLE;
+        dump_failed_compute(dev, &cis[0], br);
+        return br;
+    }
+
+    // Fallback on batch failure: preserve any pipelines that succeeded and isolate/dump failing entries
+    VkResult firstErr = br;
     for (uint32_t i = 0; i < n; i++) {
+        if (out[i] != VK_NULL_HANDLE) continue;
         VkPipeline one = VK_NULL_HANDLE;
         VkResult r = real_CreateComputePipelines(dev, cache, 1, &cis[i], a, &one);
-        if (r == VK_SUCCESS) out[i] = one;
-        else {
+        if (r == VK_SUCCESS) {
+            out[i] = one;
+        } else {
             out[i] = VK_NULL_HANDLE;
             if (firstErr == VK_SUCCESS) firstErr = r;
             dump_failed_compute(dev, &cis[i], r);
@@ -1329,6 +1351,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetDeviceProcAddr(VkDevice d
     if (!strcmp(name, "vkFreeCommandBuffers")) return (PFN_vkVoidFunction)m13_FreeCommandBuffers;
     if (!strcmp(name, "vkBeginCommandBuffer")) return (PFN_vkVoidFunction)m13_BeginCommandBuffer;
     if (!strcmp(name, "vkResetCommandBuffer")) return (PFN_vkVoidFunction)m13_ResetCommandBuffer;
+    if (!strcmp(name, "vkCreateCommandPool")) return (PFN_vkVoidFunction)m13_CreateCommandPool;
     if (!strcmp(name, "vkResetCommandPool")) return (PFN_vkVoidFunction)m13_ResetCommandPool;
     if (!strcmp(name, "vkEndCommandBuffer")) return (PFN_vkVoidFunction)m13_EndCommandBuffer;
     if (!strcmp(name, "vkDestroyCommandPool")) return (PFN_vkVoidFunction)m13_DestroyCommandPool;
