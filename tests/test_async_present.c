@@ -51,8 +51,21 @@ typedef struct MockPojavEnv {
     MockWindow *pojavWindow;
 } MockPojavEnv;
 
-// Exported global matching libpojavexec.so's `pojav_environ` ABI (pointer to struct whose offset 0 is ANativeWindow*)
+// Exported globals matching both SDL3 (MC 26.3/26.4+) and libpojavexec.so (legacy GLFW) ABIs
 __attribute__((visibility("default"))) MockPojavEnv *pojav_environ = NULL;
+static MockWindow *g_sdlMockNativeWin = NULL;
+static int g_sdlDummyWin = 0x53444c33;
+
+__attribute__((visibility("default"))) void *sdlHookGetPrimaryWindow(void) {
+    return g_sdlMockNativeWin ? (void *)&g_sdlDummyWin : NULL;
+}
+__attribute__((visibility("default"))) uint32_t SDL_GetWindowProperties(void *w) {
+    return (w == (void *)&g_sdlDummyWin) ? 42u : 0u;
+}
+__attribute__((visibility("default"))) void *SDL_GetPointerProperty(uint32_t props, const char *name, void *defVal) {
+    if (props == 42u && name && strcmp(name, "SDL.window.android.window") == 0) return g_sdlMockNativeWin;
+    return defVal;
+}
 
 static double now_ms(void) {
     struct timespec ts;
@@ -125,8 +138,9 @@ int main(void) {
     win.cancelBuffer = mock_real_cancelBuffer;
     win.refs = 1;
 
-    MockPojavEnv env = { &win };
-    pojav_environ = &env;
+    // Test SDL3 window discovery first (pojav_environ stays NULL, matching MC 26.3/26.4+ SDL3 path!)
+    g_sdlMockNativeWin = &win;
+    pojav_environ = NULL;
 
     // Load system libvulkan.so (which loads libmaleoon_wrap.so in isolated driverNs via redirect_isolated.c)
     void *lh = dlopen("/system/lib64/libvulkan.so", RTLD_NOW | RTLD_LOCAL);

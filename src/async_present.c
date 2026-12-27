@@ -59,8 +59,6 @@ _Static_assert(offsetof(M13NativeWindow, queueBuffer) == 0xb0, "ANativeWindow::q
 _Static_assert(offsetof(M13NativeWindow, cancelBuffer) == 0xb8, "ANativeWindow::cancelBuffer offset mismatch");
 #endif
 
-static void alog(const char *s) { (void)!write(2, s, strlen(s)); }
-
 static uint64_t now_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -80,12 +78,13 @@ bool m13_async_present_enabled(void) {
     return !(strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "false") == 0);
 }
 
-// --- Cross-namespace ELF symbol lookup for pojav_environ ---
+// --- Cross-namespace ELF symbol lookup (works across Android classloader-namespace <-> driverNs) ---
 static uintptr_t elf_dyn_ptr(uintptr_t base, Elf64_Addr val) {
     return (val >= base) ? (uintptr_t)val : (base + (uintptr_t)val);
 }
 
 typedef struct PhdrFindCtx {
+    const char *libSubstr;
     const char *symName;
     void *foundAddr;
 } PhdrFindCtx;
@@ -146,12 +145,11 @@ static void *lookup_sym_in_phdr(const struct dl_phdr_info *info, const char *sym
     return NULL;
 }
 
-static int find_pojav_cb(struct dl_phdr_info *info, size_t size, void *data) {
+static int find_sym_phdr_cb(struct dl_phdr_info *info, size_t size, void *data) {
     (void)size;
     PhdrFindCtx *ctx = (PhdrFindCtx *)data;
     if (!info->dlpi_name) return 0;
-    // Match libpojavexec.so (FCL / Pojav / Zalith) or test binary exporting pojav_environ
-    bool candidate = (strstr(info->dlpi_name, "libpojavexec") != NULL) ||
+    bool candidate = (ctx->libSubstr && strstr(info->dlpi_name, ctx->libSubstr) != NULL) ||
                      (info->dlpi_name[0] == '\0') ||
                      (strstr(info->dlpi_name, "test_async_present") != NULL);
     if (!candidate) return 0;
@@ -163,36 +161,89 @@ static int find_pojav_cb(struct dl_phdr_info *info, size_t size, void *data) {
     return 0;
 }
 
-// Returns pointer to the global `pojav_environ` variable (which itself is `struct pojav_environ_s *`,
-// whose field at offset 0x00 is `ANativeWindow *pojavWindow`).
-static void ***resolve_pojav_environ_sym(void) {
-    static void ***cached = NULL;
-    static int probed = 0;
-    if (__atomic_load_n(&probed, __ATOMIC_ACQUIRE)) return cached;
-
-    void *sym = dlsym(RTLD_DEFAULT, "pojav_environ");
-    if (!sym) {
-        void *h = dlopen("libpojavexec.so", RTLD_NOLOAD);
-        if (h) sym = dlsym(h, "pojav_environ");
+static void *find_sym_cross_ns(const char *libSoName, const char *libSubstr, const char *symName) {
+    void *sym = dlsym(RTLD_DEFAULT, symName);
+    if (sym) return sym;
+    if (libSoName) {
+        void *h = dlopen(libSoName, RTLD_NOLOAD);
+        if (h) {
+            sym = dlsym(h, symName);
+            if (sym) return sym;
+        }
     }
-    if (!sym) {
-        PhdrFindCtx ctx = { "pojav_environ", NULL };
-        dl_iterate_phdr(find_pojav_cb, &ctx);
-        sym = ctx.foundAddr;
-    }
-    cached = (void ***)sym;
-    __atomic_store_n(&probed, 1, __ATOMIC_RELEASE);
-    return cached;
+    PhdrFindCtx ctx = { libSubstr, symName, NULL };
+    dl_iterate_phdr(find_sym_phdr_cb, &ctx);
+    return ctx.foundAddr;
 }
 
-static M13NativeWindow *get_pojav_window(void) {
-    void ***envSym = resolve_pojav_environ_sym();
-    if (!envSym) return NULL;
-    void **env = *envSym;
-    if (!env) return NULL;
-    M13NativeWindow *win = (M13NativeWindow *)env[0];
-    if (!win || win->common.magic != M13_NATIVE_WINDOW_MAGIC || !win->queueBuffer) return NULL;
-    return win;
+// --- Window discovery: SDL3 (MC 26.3/26.4+) + pojav_environ (GLFW / legacy MC / Pojav / Zalith) ---
+typedef void *(*PFN_sdlHookGetPrimaryWindow)(void);
+typedef void **(*PFN_SDL_GetWindows)(int *count);
+typedef uint32_t (*PFN_SDL_GetWindowProperties)(void *window);
+typedef void *(*PFN_SDL_GetPointerProperty)(uint32_t props, const char *name, void *defaultValue);
+typedef void (*PFN_SDL_free)(void *mem);
+
+static M13NativeWindow *discover_native_window(const char **outSource) {
+    static void ***s_pojavEnvSym = NULL;
+    static PFN_sdlHookGetPrimaryWindow s_sdlPrimary = NULL;
+    static PFN_SDL_GetWindows s_sdlGetWins = NULL;
+    static PFN_SDL_GetWindowProperties s_sdlGetProps = NULL;
+    static PFN_SDL_GetPointerProperty s_sdlGetPtr = NULL;
+    static PFN_SDL_free s_sdlFree = NULL;
+    static uint64_t s_lastMissLogUs = 0;
+
+    // 1) Try SDL3 path (Minecraft 26.3/26.4+ on FCL uses libSDL3.so!)
+    if (!s_sdlGetProps) s_sdlGetProps = (PFN_SDL_GetWindowProperties)find_sym_cross_ns("libSDL3.so", "libSDL3", "SDL_GetWindowProperties");
+    if (!s_sdlGetPtr) s_sdlGetPtr = (PFN_SDL_GetPointerProperty)find_sym_cross_ns("libSDL3.so", "libSDL3", "SDL_GetPointerProperty");
+    if (!s_sdlGetWins) s_sdlGetWins = (PFN_SDL_GetWindows)find_sym_cross_ns("libSDL3.so", "libSDL3", "SDL_GetWindows");
+    if (!s_sdlFree) s_sdlFree = (PFN_SDL_free)find_sym_cross_ns("libSDL3.so", "libSDL3", "SDL_free");
+    if (!s_sdlPrimary) s_sdlPrimary = (PFN_sdlHookGetPrimaryWindow)find_sym_cross_ns("libpojavexec.so", "libpojavexec", "sdlHookGetPrimaryWindow");
+
+    void *sdlWin = NULL;
+    M13NativeWindow *sdlNative = NULL;
+    if (s_sdlGetProps && s_sdlGetPtr) {
+        if (s_sdlPrimary) sdlWin = s_sdlPrimary();
+        if (!sdlWin && s_sdlGetWins) {
+            int cnt = 0;
+            void **wins = s_sdlGetWins(&cnt);
+            if (wins && cnt > 0) sdlWin = wins[0];
+            if (wins && s_sdlFree) s_sdlFree(wins);
+        }
+        if (sdlWin) {
+            uint32_t props = s_sdlGetProps(sdlWin);
+            if (props != 0) {
+                sdlNative = (M13NativeWindow *)s_sdlGetPtr(props, "SDL.window.android.window", NULL);
+                if (sdlNative && sdlNative->common.magic == M13_NATIVE_WINDOW_MAGIC && sdlNative->queueBuffer) {
+                    if (outSource) *outSource = "SDL3";
+                    return sdlNative;
+                }
+            }
+        }
+    }
+
+    // 2) Try GLFW / pojav_environ->pojavWindow (offset 0x00)
+    if (!s_pojavEnvSym) s_pojavEnvSym = (void ***)find_sym_cross_ns("libpojavexec.so", "libpojavexec", "pojav_environ");
+    void **pojavEnv = s_pojavEnvSym ? *s_pojavEnvSym : NULL;
+    M13NativeWindow *pojavWin = pojavEnv ? (M13NativeWindow *)pojavEnv[0] : NULL;
+    if (pojavWin && pojavWin->common.magic == M13_NATIVE_WINDOW_MAGIC && pojavWin->queueBuffer) {
+        if (outSource) *outSource = "pojav_environ";
+        return pojavWin;
+    }
+
+    // Diagnostic log (rate-limited to once per 5s) so misses are never silent
+    uint64_t tNow = now_us();
+    if (s_lastMissLogUs == 0 || (tNow - s_lastMissLogUs) >= 5000000ULL) {
+        s_lastMissLogUs = tNow;
+        unsigned sdlMagic = sdlNative ? (unsigned)sdlNative->common.magic : 0u;
+        unsigned pMagic = pojavWin ? (unsigned)pojavWin->common.magic : 0u;
+        char msg[320];
+        int n = snprintf(msg, sizeof(msg),
+            "[m13-async] window probe miss: sdlApi=%d sdlWin=%p sdlNative=%p(magic=0x%x) pojavSym=%p pojavEnv=%p pojavWin=%p(magic=0x%x)\n",
+            (s_sdlGetProps && s_sdlGetPtr) ? 1 : 0, sdlWin, (void *)sdlNative, sdlMagic,
+            (void *)s_pojavEnvSym, (void *)pojavEnv, (void *)pojavWin, pMagic);
+        (void)!write(2, msg, (size_t)n);
+    }
+    return NULL;
 }
 
 // --- Async Present Worker Engine ---
@@ -416,7 +467,7 @@ static int hook_cancelBuffer(M13NativeWindow *win, M13NativeWindowBuffer *buf, i
     return realCb ? realCb(win, buf, fenceFd) : 0;
 }
 
-static bool winhook_attach(M13NativeWindow *win) {
+static bool winhook_attach(M13NativeWindow *win, const char *source) {
     if (!win || win->common.magic != M13_NATIVE_WINDOW_MAGIC || !win->queueBuffer) return false;
     pthread_mutex_lock(&g_hookLock);
     WinHook *wh = find_winhook_locked(win);
@@ -445,10 +496,10 @@ static bool winhook_attach(M13NativeWindow *win) {
             wh->hooked = true;
             int minUndeq = -1;
             if (win->query) win->query(win, M13_NW_MIN_UNDEQUEUED_BUFFERS, &minUndeq);
-            char msg[192];
+            char msg[224];
             int n = snprintf(msg, sizeof(msg),
-                "[m13-async] attached ANativeWindow=%p minUndequeued=%d (zero-config async Present active)\n",
-                (void *)win, minUndeq);
+                "[m13-async] attached ANativeWindow=%p via %s (minUndequeued=%d, zero-config async Present active)\n",
+                (void *)win, source ? source : "?", minUndeq);
             (void)!write(2, msg, (size_t)n);
         } else {
             if (win->common.decRef) win->common.decRef(&win->common);
@@ -494,7 +545,8 @@ static void winhook_detach(M13NativeWindow *win) {
 
 void m13_async_present_ensure_window(void) {
     if (!m13_async_present_enabled()) return;
-    M13NativeWindow *win = get_pojav_window();
+    const char *src = NULL;
+    M13NativeWindow *win = discover_native_window(&src);
     if (!win) return;
     M13NativeWindow *prev = __atomic_load_n(&g_activeWin, __ATOMIC_ACQUIRE);
     if (win == prev) return;
@@ -502,7 +554,7 @@ void m13_async_present_ensure_window(void) {
     if (prev && prev != win) {
         winhook_detach(prev);
     }
-    if (winhook_attach(win)) {
+    if (winhook_attach(win, src)) {
         __atomic_store_n(&g_activeWin, win, __ATOMIC_RELEASE);
     }
 }
