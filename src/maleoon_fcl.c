@@ -17,6 +17,7 @@
 #include <vulkan/vulkan.h>
 #include "divisor_emul.h"
 #include "fmt_sub.h"
+#include "async_present.h"
 
 static void log_msg(const char *s) { write(2, s, strlen(s)); }
 
@@ -668,9 +669,12 @@ static VKAPI_ATTR void VKAPI_CALL m13_DestroyDevice(VkDevice dev, const VkAlloca
             __atomic_sub_fetch(&g_pushLayoutCount, 1, __ATOMIC_RELEASE);
         } else lp = &(*lp)->next;
     }
+    bool noDevsLeft = false;
     if (g_first_dev == dev) g_first_dev = g_devs ? g_devs->dev : NULL;
+    noDevsLeft = (g_devs == NULL);
     pthread_mutex_unlock(&g_lock);
 
+    if (noDevsLeft) m13_async_present_detach_all();
     cleanup_sub_images_for_device(dev);
     cleanup_mods_for_device(dev);
 
@@ -1503,6 +1507,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDevice(VkPhysicalDevice pd, cons
         get_dev_state(*out, true);
         pthread_mutex_unlock(&g_lock);
         m13_enable_huawei_shader_cache(*out);
+        m13_async_present_ensure_window();
     }
     return r;
 }
@@ -1564,6 +1569,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_QueueSignalReleaseImageANDROID(
     if (!fn && g_first_dev) fn = (PFN_vkQueueSignalReleaseImageANDROID)dev_proc(g_first_dev, "vkQueueSignalReleaseImageANDROID");
     if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
 
+    m13_async_present_ensure_window();
     VkResult r = fn(queue, waitSemaphoreCount, pWaitSemaphores, image, pNativeFenceFd);
     if (r == VK_SUCCESS && pNativeFenceFd && *pNativeFenceFd >= 0 && m13_sync_present_enabled()) {
         static int loggedOnce = 0;

@@ -16,7 +16,6 @@ if [ -z "$DRIVER_SO_DIR" ]; then
     mkdir -p "$DRIVER_SO_DIR"
     "$ROOT/scripts/collect_vendor_libs.sh" "$DRIVER_SO_DIR"
     cp -f "$BUILD/libmaleoon_wrap.so" "$DRIVER_SO_DIR/libmaleoon_wrap.so"
-    cp -f "$BUILD/libm13_vkloader.so" "$DRIVER_SO_DIR/libm13_vkloader.so"
 fi
 
 # Vulkan 头文件探测（与 build_apk.sh 一致）
@@ -42,10 +41,10 @@ glslangValidator -V "$ROOT/tests/shaders/read_img.comp" -o "$WORK/read_img.spv"
 # 2) 编译隔离命名空间加载 hook（精确模拟 FCL hook.c 的 driverNs 参数）
 clang -shared -fPIC -O2 -Wall "$ROOT/tests/redirect_isolated.c" -o "$WORK/libredirect_iso.so" -ldl
 
-# 3) 编译 10 个测试程序
-TESTS="test_all test_div test_push_incr test_div_ind test_vp_loader test_fmt_subst test_comp_dump test_vk13_ext test_sync_present test_async_loader"
+# 3) 编译 10 个测试程序（-rdynamic 供 test_async_present 导出模拟 pojav_environ 符号）
+TESTS="test_all test_div test_push_incr test_div_ind test_vp_loader test_fmt_subst test_comp_dump test_vk13_ext test_sync_present test_async_present"
 for t in $TESTS; do
-    clang -O1 -Wall -Wno-incompatible-pointer-types-discards-qualifiers -Wno-unused-variable \
+    clang -O1 -rdynamic -Wall -Wno-incompatible-pointer-types-discards-qualifiers -Wno-unused-variable \
         -I"$INC" "$ROOT/tests/$t.c" -o "$WORK/$t" -ldl -lm
 done
 
