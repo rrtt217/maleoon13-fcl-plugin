@@ -18,6 +18,7 @@
 #include "divisor_emul.h"
 #include "fmt_sub.h"
 #include "async_present.h"
+#include "vendor_loader.h"
 
 static void log_msg(const char *s) { write(2, s, strlen(s)); }
 
@@ -1692,61 +1693,18 @@ static int my_hal_open(void *mod, const char *id, void **out_dev) {
 
 static void ensure_loaded(void) {
     if (real_lib) return;
-    Dl_info di;
-    char dir[1024] = {0};
-    if (dladdr((void*)&m13_GetInstanceProcAddr, &di) && di.dli_fname) {
-        strncpy(dir, di.dli_fname, sizeof(dir) - 1);
-        char *slash = strrchr(dir, '/');
-        if (slash) *slash = 0;
-    }
-    char path[1280];
-    if (dir[0]) {
-        const char *pre[] = {
-            "libc_secshared.so", "libz.so", "liblog.so", "libion.so",
-            "libcutils.so", "libnativewindow.so", "libutilscallstack.so",
-            "libsync.so", "libbishenggpucompiler_v200.so", NULL
-        };
-        for (int i = 0; pre[i]; i++) {
-            snprintf(path, sizeof(path), "%s/%s", dir, pre[i]);
-            dlopen(path, RTLD_NOW | RTLD_GLOBAL);
-        }
-        snprintf(path, sizeof(path), "%s/libhvgr_vendor_orig.so", dir);
-        real_lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    }
-    if (!real_lib) real_lib = dlopen("libhvgr_vendor_orig.so", RTLD_NOW | RTLD_LOCAL);
-    if (!real_lib) {
-        char b[512]; snprintf(b, sizeof(b), "[m13] failed to dlopen vendor ICD: %s\n", dlerror()); log_msg(b);
-        return;
-    }
+    char src_desc[320] = {0};
+    real_lib = m13_load_vendor_icd((const void *)&m13_GetInstanceProcAddr, src_desc, sizeof(src_desc));
+    if (!real_lib) return;
+
     real_gipa = (GipaFn)dlsym(real_lib, "vkGetInstanceProcAddr");
     real_gdpa = (GdpaFn)dlsym(real_lib, "vkGetDeviceProcAddr");
     real_hmi = dlsym(real_lib, "HMI");
 
     if (real_gipa) {
         Dl_info vdi;
-        if (dladdr((void*)real_gipa, &vdi) && vdi.dli_fbase) {
-            char *vb = (char*)vdi.dli_fbase;
-            unsigned int *b1 = (unsigned int*)(vb + 0x2c6fec);
-            unsigned int *b2 = (unsigned int*)(vb + 0x2c7114);
-            if (*b1 == 0x350006c0 && *b2 == 0x35fffd80) {
-                long ps = sysconf(_SC_PAGESIZE);
-                void *pg1 = (void*)((unsigned long)b1 & ~(unsigned long)(ps-1));
-                void *pg2 = (void*)((unsigned long)b2 & ~(unsigned long)(ps-1));
-                if (mprotect(pg1, ps, PROT_READ|PROT_WRITE|PROT_EXEC) == 0 && mprotect(pg2, ps, PROT_READ|PROT_WRITE|PROT_EXEC) == 0) {
-                    *b1 = 0xd503201f; *b2 = 0xd503201f;
-                    __builtin___clear_cache((char*)b1, (char*)b1+4);
-                    __builtin___clear_cache((char*)b2, (char*)b2+4);
-                    mprotect(pg1, ps, PROT_READ|PROT_EXEC);
-                    mprotect(pg2, ps, PROT_READ|PROT_EXEC);
-                    log_msg("[m13] vertexPipelineStoresAndAtomics validator unlocked (in-memory)\n");
-                } else {
-                    log_msg("[m13] WARNING: mprotect failed when patching vertexPipelineStoresAndAtomics validator\n");
-                }
-            } else {
-                char wb[160];
-                int wn = snprintf(wb, sizeof(wb), "[m13] WARNING: vendor validator opcode mismatch (b1=0x%08x b2=0x%08x), patch skipped\n", *b1, *b2);
-                write(2, wb, wn);
-            }
+        if (dladdr((void *)real_gipa, &vdi) && vdi.dli_fbase) {
+            m13_unlock_vendor_validator(vdi.dli_fbase);
         }
     }
 }

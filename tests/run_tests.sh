@@ -1,20 +1,25 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # 在与 FCL hook.c 完全一致的隔离 driverNs 中运行包装层回归测试。
-# 默认测试 build/libmaleoon_wrap.so；可用 DRIVER_SO_DIR 指定其它目录（如最终 APK 抽出的库目录）。
+# 默认使用零闭源模式（build/driver_path 中仅放 libmaleoon_wrap.so，不放任何厂商/系统 .so）；
+# 如需测试旧版 bundled 模式，可传 BUNDLE_VENDOR_LIBS=1 或用 DRIVER_SO_DIR 指定目录。
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
 WORK="$BUILD/test_work"
 DRIVER_SO_DIR="${DRIVER_SO_DIR:-}"
+BUNDLE_VENDOR_LIBS="${BUNDLE_VENDOR_LIBS:-0}"
 
 if [ -z "$DRIVER_SO_DIR" ]; then
     if [ ! -f "$BUILD/libmaleoon_wrap.so" ]; then
-        echo "未找到 build/libmaleoon_wrap.so，先执行构建（SKIP_VENDOR_COLLECT 默认开启测试所需库收集）..."
+        echo "未找到 build/libmaleoon_wrap.so，先执行构建..."
         "$ROOT/scripts/build_apk.sh"
     fi
     DRIVER_SO_DIR="$BUILD/driver_path"
+    rm -rf "$DRIVER_SO_DIR"
     mkdir -p "$DRIVER_SO_DIR"
-    "$ROOT/scripts/collect_vendor_libs.sh" "$DRIVER_SO_DIR"
+    if [ "$BUNDLE_VENDOR_LIBS" = "1" ]; then
+        "$ROOT/scripts/collect_vendor_libs.sh" "$DRIVER_SO_DIR"
+    fi
     cp -f "$BUILD/libmaleoon_wrap.so" "$DRIVER_SO_DIR/libmaleoon_wrap.so"
 fi
 
@@ -41,15 +46,15 @@ glslangValidator -V "$ROOT/tests/shaders/read_img.comp" -o "$WORK/read_img.spv"
 # 2) 编译隔离命名空间加载 hook（精确模拟 FCL hook.c 的 driverNs 参数）
 clang -shared -fPIC -O2 -Wall "$ROOT/tests/redirect_isolated.c" -o "$WORK/libredirect_iso.so" -ldl
 
-# 3) 编译 10 个测试程序（-rdynamic 供 test_async_present 导出模拟 pojav_environ 符号）
-TESTS="test_all test_div test_push_incr test_div_ind test_vp_loader test_fmt_subst test_comp_dump test_vk13_ext test_sync_present test_async_present"
+# 3) 编译 11 个测试程序（-rdynamic 供 test_async_present 导出模拟 pojav_environ 符号）
+TESTS="test_all test_div test_push_incr test_div_ind test_vp_loader test_fmt_subst test_comp_dump test_vk13_ext test_sync_present test_async_present test_zero_blob"
 for t in $TESTS; do
     clang -O1 -rdynamic -Wall -Wno-incompatible-pointer-types-discards-qualifiers -Wno-unused-variable \
         -I"$INC" "$ROOT/tests/$t.c" -o "$WORK/$t" -ldl -lm
 done
 
 # 4) 运行测试（不依赖外部 LD_LIBRARY_PATH）
-echo "=== 测试目标目录: $DRIVER_SO_DIR ==="
+echo "=== 测试目标目录: $DRIVER_SO_DIR (文件数: $(ls -1 "$DRIVER_SO_DIR" | wc -l)) ==="
 pass=0
 fail=0
 cd "$WORK"
