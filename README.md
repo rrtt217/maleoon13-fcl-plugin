@@ -15,11 +15,12 @@ Maleoon 910 的原厂闭源驱动 `vulkan.hvgr_v200.so` 内部包含大量 Vulka
 
 | 功能 | 实现位置 | 说明 |
 |---|---|---|
+| 零闭源系统 SP-HAL 直连加载 | `src/vendor_loader.c`、`src/vendor_loader.h` | **v0.2.0+ 默认模式**：APK 不再内置任何华为闭源驱动或系统 `.so`（体积 ~57 KB）；运行时通过三级 `sphal` 命名空间探测 + `open("/vendor/lib64/hw/vulkan.*.so")` + `ANDROID_DLEXT_USE_LIBRARY_FD`（非 `"vulkan."` 虚拟名，避免 FCL hook 递归）直接映射本机原厂驱动与毕昇编译器，并向下兼容本地 `libhvgr_vendor_orig.so` / `M13_VENDOR_LIB` |
 | HMI / GIPA / GDPA 拦截与系统扩展保留 | `src/maleoon_fcl.c` | 保留系统 `libvulkan.so` 的原生 `VK_KHR_swapchain`、`VK_KHR_android_surface` 等 loader 扩展 |
 | 解锁 `apiVersion 1.3.0` 与原厂隐藏扩展/特性 | `src/maleoon_fcl.c` | 解锁 `VK_KHR_dynamic_rendering`、`VK_KHR_copy_commands2`、`VK_KHR_maintenance4`、`VK_EXT_extended_dynamic_state`、`VK_EXT_extended_dynamic_state2`、`VK_EXT_private_data`、`VK_EXT_pipeline_creation_cache_control`、`VK_EXT_subgroup_size_control`、`VK_EXT_shader_demote_to_helper_invocation`、`VK_KHR_shader_terminate_invocation`、`VK_KHR_shader_integer_dot_product`、`VK_EXT_tooling_info`；修复 `Vulkan13Properties::maxBufferSize=0`；补全 KHR/EXT 别名映射 |
 | 华为原厂 `super_cache` 磁盘管线缓存 | `src/maleoon_fcl.c` | `vkCreateDevice` 后自动调用原厂 `vkSetDeviceCacheDirHUAWEI` 启用持久化管线缓存（优先 `<app_cache>/m13_vk_cache`，支持 `M13_SHADER_CACHE=0` 关闭或 `M13_SHADER_CACHE_DIR` 覆盖），大幅缩短二次启动与切换光影编译耗时 |
 | 零配置内置异步呈现防闪回（满帧率） | `src/async_present.c`、`src/maleoon_fcl.c` | 直接内置于 `libmaleoon_wrap.so`：跨命名空间自动探测 **SDL3（MC 26.3/26.4+，`SDL.window.android.window`）** 与 **GLFW（`pojav_environ->pojavWindow`）** 的 `ANativeWindow*`，零环境变量/零手动配置自动把 `ANativeWindow::queueBuffer` 移交独立后台 FIFO 线程 `poll(releaseFenceFd)` 完毕后再以 `NO_FENCE(-1)` 提交，消除华为 `latch_unsignaled=1` + `TextureView` 整帧闪回且保持 CPU/GPU 流水线并行（默认开启，可设 `M13_ASYNC_PRESENT=0` 关闭，或 `M13_SYNC_PRESENT=1` 切回同步兜底） |
-| 解锁 `vertexPipelineStoresAndAtomics` | `src/maleoon_fcl.c` (`ensure_loaded`) | 进程内 `mprotect` 将原厂驱动偏移 `0x2c6fec`、`0x2c7114` 两处 `cbnz` 改为 `NOP`（先校验机器码），并在特性查询/建 device 中上报 |
+| 语义特征码解锁 `vertexPipelineStoresAndAtomics` | `src/vendor_loader.c` (`m13_unlock_vendor_validator`) | 扫描原厂可执行段 `PT_LOAD && PF_X`，按 Vulkan C ABI 偏移（`pEnabledFeatures +0x40`、`Features2.features +0x10` / `pNext +0x8`）+ 同目标 `bl` / `cbnz w0` 进行全局唯一性匹配，仅唯一命中时通过私有 COW 页 `mprotect` 写入 `NOP`（幂等安全，零硬编码偏移；可设 `M13_SKIP_VALIDATOR_PATCH=1` 跳过） |
 | `protectedMemory` 修正与 mutex 生命周期保护 | `src/maleoon_fcl.c` | 上报 `protectedMemory=false`；隔离命名空间内将 `pthread_mutex_destroy` 改为空操作，规避退出时 SIGABRT |
 | `VK_KHR_push_descriptor` 软件模拟 | `src/maleoon_fcl.c` | 池分配 + 增量合并缓存 + 布局干扰清理 + CB 生命周期回收 + 未使用时无锁原子快路径透传（MC 26.2–26.3 需要，26.4 起零锁透传） |
 | `VK_EXT_vertex_attribute_divisor` 软件模拟 | `src/divisor_emul.c`、`src/divisor_expand.comp` | compute 预展开实例顶点属性（支持直接/间接/索引间接绘制、动态工作组数、统一屏障合并、未使用时无锁快路径及完整 Pool/Device 显存回收）；draw 后恢复原绑定；提交时插入伴随 CB |
@@ -47,13 +48,18 @@ maleoon13-fcl-plugin/
 `clang`、`glslangValidator`、`aapt2`、`d8`、`apksigner`、`openjdk-21`（`javac`/`jar`）、`python3`。
 
 头文件目录自动探测顺序：环境变量 `VULKAN_INCLUDE_DIR` → `$HOME/maleoon13/hdrs/include` → Termux 默认 include（`$PREFIX/include`）。
-原厂驱动来源默认 `$HOME/hvgr`（含 `vulkan.hvgr_v200.so` 和 `libbishenggpucompiler_v200.so`），可通过 `export VENDOR_DIR=/path/to/libs` 覆盖。
 
-### 一键构建
+### 一键构建（默认纯开源零闭源 APK，~57 KB）
 ```sh
 ./scripts/build_apk.sh
 ```
-输出：`build/out/Maleoon-VK13-FCL-Driver-<versionName>.apk`（版本号自动读取 `AndroidManifest.xml`）。
+输出：`build/out/Maleoon-VK13-FCL-Driver-v<versionName>.apk`（版本号自动读取 `AndroidManifest.xml`，**无需收集任何厂商闭源或系统 `.so`**）。
+
+如需兼容旧版“内置厂商库”本地打包方式，可传 `--bundle-vendor`（原厂驱动来源默认 `$HOME/hvgr`，可通过 `export VENDOR_DIR=/path/to/libs` 覆盖）：
+```sh
+./scripts/build_apk.sh --bundle-vendor
+```
+输出：`build/out/Maleoon-VK13-FCL-Driver-v<versionName>-bundled.apk`。
 
 若修改了 `src/divisor_expand.comp`，先重生成内嵌 SPIR-V 头再打包（也可 `./scripts/build_apk.sh --regen-spv` 一步完成）：
 ```sh
@@ -76,7 +82,7 @@ maleoon13-fcl-plugin/
 ```
 `tests/redirect_isolated.c` 通过 linker 内部接口创建与 FCL `hook.c` 相同参数的隔离命名空间（`type=3`、`ld_lib_path=NULL`、`default_lib_path=DRIVER_PATH`、`permitted_paths=NULL`）加载插件，并在**不设置 `LD_LIBRARY_PATH`、不预加载外部 mutex shim** 的条件下做真 GPU 测试。
 
-默认包含 10 项测试：
+默认以**零闭源模式**运行（`build/driver_path` 中仅放 1 个 `libmaleoon_wrap.so`，不含任何厂商或系统 `.so`），包含 11 项测试：
 1. `test_all`：动态渲染清屏像素精确 + push 多轮与 CB reset 回收。
 2. `test_div`：divisor=2 直接绘制像素精确 + `ResetCommandPool`/`DestroyCommandPool`/`DestroyDevice` 生命周期与显存回收。
 3. `test_push_incr`：push 增量保留（第二次只推 binding 0，binding 1/2 保留）。
@@ -87,6 +93,7 @@ maleoon13-fcl-plugin/
 8. `test_vk13_ext`：新解锁的 Vulkan 1.3 扩展/特性（`maxBufferSize`、PrivateDataEXT、CacheControl、EDS1+2 动态剔除渲染）及 `HUAWEI super_cache` 跨 Device 磁盘缓存命中加速。
 9. `test_sync_present`：`vkQueueSignalReleaseImageANDROID` 同步兜底开关双向验证（默认透传 vendor fence，`M13_SYNC_PRESENT=1` 等待完成转 `NO_FENCE`）。
 10. `test_async_present`：隔离 `driverNs` 内 `libmaleoon_wrap.so` 自动跨命名空间发现 SDL3 / `pojav_environ` 窗口、渲染线程非阻塞 `queueBuffer` 移交、后台 FIFO 保序 `NO_FENCE(-1)` 提交及 `vkDestroyDevice` 自动排空还原。
+11. `test_zero_blob`：纯零闭源目录 + 模拟 Android HWUI 预加载 `sphal` 共存验证，校验 `/vendor/lib64/hw/vulkan.hvgr_*.so` 与毕昇编译器映射以及 `pEnabledFeatures`/`Features2` 双路径语义特征码解锁。
 
 若要对**最终打包签名后的 APK 抽出的库**做闭环测试：
 ```sh
