@@ -1,0 +1,8 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D tex;
+layout(set = 0, binding = 1) buffer Out { vec4 v[2]; };
+void main() {
+    v[0] = texelFetch(tex, ivec2(1, 1), 0);
+    v[1] = texelFetch(tex, ivec2(999, 999), 0);
+}

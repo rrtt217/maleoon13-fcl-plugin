@@ -42,6 +42,36 @@ glslangValidator -V "$ROOT/tests/shaders/div_f.frag" -o "$WORK/div_f.spv"
 glslangValidator -V "$ROOT/tests/shaders/tri.vert" -o "$WORK/tri.spv"
 glslangValidator -V "$ROOT/tests/shaders/snorm.frag" -o "$WORK/snorm_frag.spv"
 glslangValidator -V "$ROOT/tests/shaders/read_img.comp" -o "$WORK/read_img.spv"
+glslangValidator -V "$ROOT/tests/shaders/wg_poison.comp" -o "$WORK/wg_poison.spv"
+glslangValidator -V "$ROOT/tests/shaders/wg_zero.comp" -o "$WORK/wg_zero.spv"
+glslangValidator -V "$ROOT/tests/shaders/oob_rg.comp" -o "$WORK/oob_rg.spv"
+# 为 wg_zero.spv 注入 OpConstantNull Workgroup 初始化器，以真实检验 VK_KHR_zero_initialize_workgroup_memory
+python3 - "$WORK/wg_zero.spv" <<'PY'
+import struct, sys
+p = sys.argv[1]
+with open(p, 'rb') as f: raw = f.read()
+words = list(struct.unpack(f'<{len(raw)//4}I', raw))
+bound = words[3]; idx = 5; out = words[:5]; patched = False
+while idx < len(words):
+    wc = words[idx] >> 16; op = words[idx] & 0xffff; ins = words[idx:idx+wc]
+    if op == 59 and wc == 4 and ins[3] == 4:
+        ptr_ty = ins[1]; pointee = None; j = 5
+        while j < len(words):
+            c2 = words[j] >> 16; o2 = words[j] & 0xffff
+            if o2 == 32 and words[j+1] == ptr_ty: pointee = words[j+3]; break
+            j += c2
+        assert pointee is not None
+        null_id = bound; bound += 1
+        out.extend([(3 << 16) | 46, pointee, null_id])
+        out.extend([(5 << 16) | 59, ins[1], ins[2], ins[3], null_id])
+        patched = True
+    else:
+        out.extend(ins)
+    idx += wc
+assert patched
+out[3] = bound
+with open(p, 'wb') as f: f.write(struct.pack(f'<{len(out)}I', *out))
+PY
 
 # 2) 编译隔离命名空间加载 hook（精确模拟 FCL hook.c 的 driverNs 参数）
 clang -shared -fPIC -O2 -Wall "$ROOT/tests/redirect_isolated.c" -o "$WORK/libredirect_iso.so" -ldl
