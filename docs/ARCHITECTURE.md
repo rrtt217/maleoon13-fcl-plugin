@@ -15,8 +15,8 @@
 - `vk_icdNegotiateLoaderICDInterfaceVersion` 硬编码返回 `3`。
 - `vkCreateDevice` 内的校验器（偏移 `0x341148`）后有两处失败 `cbnz` 分支：`0x2c6fec`（机器码 `0x350006c0`）和 `0x2c7114`（`0x35fffd80`）。`ensure_loaded()` 校验机器码匹配后进程内改为 NOP（`0xd503201f`），解锁 `vertexPipelineStoresAndAtomics`（实测硬件与毕昇均支持，GPU 原子写结果精确）。
 - `GDPA` 核心 Vulkan 1.3 命令是**非 KHR/EXT 名**（如 `vkCmdBeginRendering`、`vkQueueSubmit2`、`vkCmdSetCullMode`、`vkCreatePrivateDataSlot`），带 KHR/EXT 后缀名反而 NULL，故用别名表映射。
-- 实测验证原厂驱动隐藏了完整的 `VK_EXT_extended_dynamic_state`、`VK_EXT_extended_dynamic_state2`、`VK_EXT_private_data`、`VK_EXT_pipeline_creation_cache_control`、`VK_EXT_subgroup_size_control`（支持 `requiredSubgroupSize=32/64`）、`VK_EXT_shader_demote_to_helper_invocation`、`VK_KHR_shader_terminate_invocation`、`VK_KHR_shader_integer_dot_product`、`VK_EXT_tooling_info`；同时修复了原厂 `VkPhysicalDeviceVulkan13Properties::maxBufferSize == 0` 漏填问题。
-- 实测确认**不可用**的特性（禁止伪造）：`shaderInt64` 与 `VK_EXT_shader_atomic_float` 触发毕昇 LLVM 后端崩溃；`logicOp` 与 `dualSrcBlend` 硬件静默失效。
+- 实测验证原厂驱动隐藏了完整的 `VK_EXT_extended_dynamic_state`、`VK_EXT_extended_dynamic_state2`、`VK_EXT_private_data`、`VK_EXT_pipeline_creation_cache_control`、`VK_EXT_subgroup_size_control`（支持 `requiredSubgroupSize=32/64`）、`VK_KHR_shader_integer_dot_product`（结果精确，但 `*Accelerated=0`）、`VK_EXT_tooling_info`；同时修复了原厂 `VkPhysicalDeviceVulkan13Properties::maxBufferSize == 0` 漏填问题。
+- 实测确认**不可用**的特性（禁止伪造）：`shaderInt64` 与 `VK_EXT_shader_atomic_float` 触发毕昇 LLVM 后端崩溃；`VK_EXT_shader_demote_to_helper_invocation`（即使仅 `demote;`）与 `VK_KHR_shader_terminate_invocation` 分别崩溃在 `llvm.hivoyager.helper.mask` 与 `llvm.hivoyager.terminate`；`logicOp` 与 `dualSrcBlend` 硬件静默失效；`vertexPipelineStoresAndAtomics` 幂等写正确，但顶点 `atomicAdd` 在 TBDR 下执行 2 次（已知非 Conformant 实现缺陷）；片元着色器 `atomicAnd`/`atomicOr` 组合在 0 附件 RP 下读 `gl_SampleMaskIn` 存在异常（直接写每像素 `gl_SampleMaskIn[0]` 在 1x/4x 下 64/64 精确）。
 - 原厂导出的私有接口 `vkSetDeviceCacheDirHUAWEI(VkDevice, const char*)` 可开启内部 `super_cache` 磁盘管线缓存（即使应用未传 `VkPipelineCache`，跨 Device 二次编译实测从 ~7-10ms 降至 <0.1ms）。
 
 ## 4. 各模拟层与性能优化要点

@@ -1,0 +1,29 @@
+#version 450
+layout(local_size_x = 16) in;
+struct S {
+    uint a;
+    uint b;
+    vec2 v;
+    uint pad[3];
+};
+shared S ss[16];
+layout(std430, set = 0, binding = 0) buffer Out {
+    uint nz;
+    uint sampleVals[8];
+} outb;
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint bad = 0u;
+    if (ss[i].a != 0u) bad++;
+    if (ss[i].b != 0u) bad++;
+    if (floatBitsToUint(ss[i].v.x) != 0u) bad++;
+    if (floatBitsToUint(ss[i].v.y) != 0u) bad++;
+    if (ss[i].pad[0] != 0u) bad++;
+    if (ss[i].pad[1] != 0u) bad++;
+    if (ss[i].pad[2] != 0u) bad++;
+    if (bad != 0u) atomicAdd(outb.nz, bad);
+    if (gl_WorkGroupID.x == 0u && i == 0u) {
+        outb.sampleVals[0] = ss[0].a;
+        outb.sampleVals[1] = ss[0].pad[2];
+    }
+}

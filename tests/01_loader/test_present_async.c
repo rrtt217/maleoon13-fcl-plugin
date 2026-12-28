@@ -224,6 +224,57 @@ int main(void) {
         return 10;
     }
 
+    // 4. Test legacy GLFW / pojav_environ->pojavWindow discovery + cancelBuffer + M13_ASYNC_PRESENT=0
+    g_sdlMockNativeWin = NULL;
+    MockPojavEnv env;
+    memset(&win, 0, sizeof(win));
+    win.common.magic = M13_NATIVE_WINDOW_MAGIC;
+    win.common.incRef = win_inc;
+    win.common.decRef = win_dec;
+    win.query = mock_query;
+    win.queueBuffer = mock_real_queueBuffer;
+    win.cancelBuffer = mock_real_cancelBuffer;
+    win.refs = 1;
+    env.pojavWindow = &win;
+    pojav_environ = &env;
+
+    VkDevice dev2 = NULL;
+    if (vkCD(pd, &(VkDeviceCreateInfo){VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, 0, NULL, NULL}, NULL, &dev2) != VK_SUCCESS || !dev2) {
+        printf("ASYNC_PRES_POJAV_DEV_FAILED\n"); return 11;
+    }
+    if (win.queueBuffer == mock_real_queueBuffer || win.cancelBuffer == mock_real_cancelBuffer || win.refs != 2) {
+        printf("ASYNC_PRES_POJAV_HOOK_FAILED qhook=%d chook=%d winRefs=%d\n",
+               win.queueBuffer != mock_real_queueBuffer, win.cancelBuffer != mock_real_cancelBuffer, win.refs);
+        return 12;
+    }
+    int cp[2];
+    if (pipe(cp) != 0) return 13;
+    char one = 1; (void)!write(cp[1], &one, 1); close(cp[1]);
+    MockBuffer cbuf; memset(&cbuf, 0, sizeof(cbuf));
+    cbuf.common.magic = M13_NATIVE_BUFFER_MAGIC; cbuf.common.incRef = buf_inc; cbuf.common.decRef = buf_dec;
+    cbuf.id = 99; cbuf.refs = 1;
+    int crc = win.cancelBuffer(&win, &cbuf, cp[0]);
+    vkDD(dev2, NULL);
+    if (crc != 0 || win.queueBuffer != mock_real_queueBuffer || win.refs != 1 || cbuf.refs != 1) {
+        printf("ASYNC_PRES_CANCEL_OR_POJAV_RESTORE_FAILED crc=%d winRefs=%d bufRefs=%d\n", crc, win.refs, cbuf.refs);
+        return 14;
+    }
+
+    // 5. M13_ASYNC_PRESENT=0 must leave ANativeWindow untouched
+    setenv("M13_ASYNC_PRESENT", "0", 1);
+    VkDevice dev3 = NULL;
+    if (vkCD(pd, &(VkDeviceCreateInfo){VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, 0, NULL, NULL}, NULL, &dev3) != VK_SUCCESS || !dev3) {
+        printf("ASYNC_PRES_OFF_DEV_FAILED\n"); return 15;
+    }
+    int unhooked = (win.queueBuffer == mock_real_queueBuffer && win.refs == 1);
+    vkDD(dev3, NULL);
+    unsetenv("M13_ASYNC_PRESENT");
+    if (!unhooked) {
+        printf("ASYNC_PRES_DISABLE_SWITCH_FAILED\n");
+        return 16;
+    }
+    printf("pojav_environ + cancelBuffer + M13_ASYNC_PRESENT=0 OK\n");
+
     printf("ASYNC_PRES_GPU_TEST_PASSED\n");
     return 0;
 }

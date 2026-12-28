@@ -1,7 +1,45 @@
 # 测试说明
 
-运行 `./tests/run_tests.sh` 会在 `build/test_work/` 下编译测试 `.spv`、隔离命名空间加载器 `libredirect_iso.so` 和 11 个测试可执行文件并运行。
+测试按**激活方式**分目录、按**单一扩展/特性**拆分为独立文件（共 23 项），共用 `common/m13_test.h`：
 
-- 默认以**零闭源模式**测试 `build/libmaleoon_wrap.so`（`build/driver_path` 中仅放 1 个 `libmaleoon_wrap.so`，运行时通过 `sphal+fd` 直连本机系统原厂驱动）。
-- 兼容测试旧版 bundled 模式：`BUNDLE_VENDOR_LIBS=1 ./tests/run_tests.sh`。
-- 测试最终 APK 抽出的库：解压 `lib/arm64-v8a/*.so` 到 `build/apk_extracted` 后运行 `DRIVER_SO_DIR="$PWD/build/apk_extracted" ./tests/run_tests.sh`。
+```
+tests/
+├── common/m13_test.h              # 公共 Vulkan 加载、内存、Buffer/Image/SPV 助手
+├── shaders/                       # 测试用 GLSL 着色器
+├── 01_loader/                     # 加载链 / SP-HAL / 呈现拦截（不靠扩展名）
+│   ├── test_zero_blob.c           # 零闭源 sphal+fd + HWUI 预热共存 + 语义特征码解锁
+│   ├── test_present_sync.c        # vkQueueSignalReleaseImageANDROID 同步兜底开关
+│   └── test_present_async.c       # ANativeWindow 异步防闪回 (SDL3/pojav/cancel/disable)
+├── 02_core_unlocked/              # Core 版本/属性/Features/校验器补丁解锁
+│   ├── test_vk13_props_features.c # apiVersion 1.3.0 / Vulkan13Properties / protectedMemory=0 / 13/15 特性 / demote&term 禁用
+│   ├── test_vertex_pipeline_stores.c # vertexPipelineStoresAndAtomics (GPU 幂等写 + 2x TBDR atomic quirk 记录)
+│   └── test_variable_multisample_rate.c # variableMultisampleRate (0 附件 RP 1x vs 4x gl_SampleMaskIn 64/64)
+├── 03_ext_unlocked/               # 原厂隐藏扩展解锁 / KHR·EXT 别名映射（一扩展一文件）
+│   ├── test_ext_dynamic_rendering.c
+│   ├── test_ext_copy_commands2.c
+│   ├── test_ext_maintenance4.c
+│   ├── test_ext_synchronization2.c      # 原厂原生报真 + 包装层补 KHR 别名
+│   ├── test_ext_extended_dynamic_state.c # EDS1 + EDS2 全量 + logicOp/patch=0
+│   ├── test_ext_private_data.c
+│   ├── test_ext_pipeline_cache_control.c
+│   ├── test_ext_subgroup_size_control.c
+│   ├── test_ext_integer_dot_product.c
+│   ├── test_ext_zero_init_workgroup.c
+│   ├── test_ext_image_robustness.c
+│   └── test_ext_tooling_info.c
+├── 04_ext_emulated/               # 包装层软件模拟 / 透明格式替代
+│   ├── test_emul_push_descriptor.c
+│   ├── test_emul_vertex_divisor.c
+│   └── test_emul_snorm_format.c
+└── 05_vendor_private/             # 华为私有接口 / 包装层诊断设施
+    ├── test_huawei_super_cache.c
+    └── test_compute_batch_dump.c
+```
+
+## 运行方式
+
+- 运行全部 23 项（默认零闭源模式）：`./tests/run_tests.sh`
+- 仅运行指定激活方式分类：`./tests/run_tests.sh 03_ext_unlocked`
+- 按扩展名或关键字筛选：`./tests/run_tests.sh copy_commands2`
+- 兼容测试旧版 bundled 模式：`BUNDLE_VENDOR_LIBS=1 ./tests/run_tests.sh`
+- 测试最终 APK 抽出的库：解压 `lib/arm64-v8a/*.so` 到 `build/apk_extracted` 后运行 `DRIVER_SO_DIR="$PWD/build/apk_extracted" ./tests/run_tests.sh`

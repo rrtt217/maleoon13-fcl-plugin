@@ -1,0 +1,80 @@
+# AGENTS.md
+
+面向 AI 编码代理的项目约束、结构索引与验证流程。面向人类用户的说明见 [README.md](README.md)，逆向细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，测试目录说明见 [tests/README.md](tests/README.md)。
+
+## 1. 不可违反的约束
+
+- **零闭源默认**：禁止提交、默认打包或分发任何华为闭源/系统 `.so`（如 `vulkan.hvgr_v200.so`、`libbishenggpucompiler_v200.so`）。保留 `src/vendor_loader.c` 的 `sphal+fd` 直连机制；虚拟 soname **不得含 `"vulkan."` 子串**（会触发 FCL `liblinkerhook.so` 递归自引用）。
+- **禁止硬编码原厂二进制偏移**：`m13_unlock_vendor_validator()` 仅允许基于 ARM64 语义特征码的唯一命中补丁（COW 私有页 + 幂等检查）。
+- **禁止伪造能力**：硬件缺失或毕昇编译器崩溃的特性必须明确报 `VK_FALSE` 且不得加入 `kUnlockedExts[]`。
+- **保持只读 `pNext` 与快路径**：不得原地篡改调用方 `const` `pNext` 链；保持 `g_pushLayoutCount`、`g_divPipeCount`、`g_divExpPending`、`g_subImageCount` 的无锁原子快路径。
+- **不掩盖真实缺陷**：禁止为了变绿而放宽测试断言；若发现真机驱动/编译器异常，用独立用例或注释如实记录。
+- **未要求时不升版/不推送**：未经用户要求不要改 `AndroidManifest.xml` 版本号、打 tag 或 push 远端。
+- **不泄露凭据或私网地址**：不要在文档或提交中硬编码 SSH IP、密码或个人凭证。
+
+## 2. 仓库索引
+
+| 路径 | 职责 |
+|---|---|
+| `src/maleoon_fcl.c` | `HMI` / `GIPA` / `GDPA` 拦截、Vulkan 1.3 解锁、`kUnlockedExts[]`、`kAliases[]`、`push_descriptor` 模拟、SNORM→FP16 替换、`super_cache` 开启、compute 批处理/转储、退出期 `pthread_mutex_destroy` no-op |
+| `src/vendor_loader.{c,h}` | 零闭源 `sphal` + `ANDROID_DLEXT_USE_LIBRARY_FD` 加载原厂 ICD；ARM64 语义扫描解锁 `vertexPipelineStoresAndAtomics` 校验器 |
+| `src/async_present.{c,h}` | 跨命名空间探测 SDL3 / `pojav_environ` 窗口，后台 FIFO 线程异步 `queueBuffer`（`M13_ASYNC_PRESENT=0` 关闭） |
+| `src/divisor_emul.{c,h}` | `VK_EXT_vertex_attribute_divisor` compute 预展开、伴随 CB、屏障合并与生命周期回收 |
+| `src/divisor_expand.comp` / `src/divisor_spv.h` | 预展开 compute shader 与预生成 SPIR-V 头（改 `.comp` 后需重跑 `scripts/gen_spv_header.sh` 或 `build_apk.sh --regen-spv`） |
+| `src/fmt_sub.h` | 7 种 SNORM 渲染目标 → FP16 映射声明 |
+| `scripts/build_apk.sh` | 构建纯开源 APK（默认）及 `build/libmaleoon_wrap.so`；`--regen-spv` 重生头，`--bundle-vendor` 旧版离线打包 |
+| `tests/common/m13_test.h` | 测试公共 Vulkan 加载、内存、Buffer/Image/SPV 助手 |
+| `tests/redirect_isolated.c` | 模拟 FCL `hook.c` 的隔离 `driverNs` 加载器 |
+| `tests/run_tests.sh` | 自动发现并运行 `tests/0*/*.c`（支持分类或关键字参数过滤） |
+
+## 3. 构建与验证流程
+
+- **先判断当前主机**：运行 `uname -m` 与 `git remote -v`。非 Android `aarch64` 主机无 Maleoon GPU，只能做语法与 shader 编译检查；真机验证需在 `termux` 远端（地址见本地 `git remote -v`）执行。
+- **本地主机预检**：
+  - Shader：`glslangValidator -V tests/shaders/<file>`（Vulkan 1.3 扩展/SPIR-V 1.6 用 `--target-env vulkan1.3`）。
+  - C 语法：`gcc -fsyntax-only -Wall -Wno-unused-parameter -Wno-missing-field-initializers -Itests tests/0{2,3,4,5}_*/*.c`（`01_loader/*` 依赖 Android `<android/dlext.h>`，仅在 Termux 编译）。
+- **Termux 真机验证**：
+  - 临时文件写 `$TMPDIR`（Termux 无 `/tmp`）。
+  - 改了 `src/` 必须先跑 `./scripts/build_apk.sh` 更新 `build/libmaleoon_wrap.so`（改了 `divisor_expand.comp` 加 `--regen-spv`）。
+  - 全量测试：`./tests/run_tests.sh`（默认零闭源、`env -u LD_LIBRARY_PATH`、`LD_PRELOAD=libredirect_iso.so`）。
+  - 单项/分类：`./tests/run_tests.sh 03_ext_unlocked` 或 `./tests/run_tests.sh copy_commands2`。
+
+## 4. 新增扩展与测试规范
+
+- **解锁扩展检查清单**（缺一不可）：
+  1. 在 `src/maleoon_fcl.c` 的 `kUnlockedExts[]` 声明；
+  2. 在 `m13_GetPhysicalDeviceFeatures2` 同时处理 `Vulkan13Features` 与独立 `*Features` 结构体（保持与 `m13_CreateDevice` 一致，例如 `protectedMemory` 两处均须置 `VK_FALSE`）；
+  3. 必要时补齐 `kAliases[]`（原厂 1.3 命令多为无 KHR/EXT 后缀名）；
+  4. 在 `m13_CreateDevice` 剥离原厂不认识的扩展名与模拟扩展特征结构体；
+  5. **必须**添加真 GPU 执行回读测试（仅验证 `vkCreateDevice == VK_SUCCESS` 不算通过）。
+- **测试目录组织**（严禁在 `tests/` 根目录堆放杂项测试或死 shader）：
+  - `01_loader/`：加载链、`sphal+fd`、呈现拦截（不靠扩展名）。
+  - `02_core_unlocked/`：Core 版本、属性、Features、校验器补丁。
+  - `03_ext_unlocked/`：原厂隐藏扩展解锁/别名映射，**一扩展一文件**。
+  - `04_ext_emulated/`：软件模拟与透明替代层。
+  - `05_vendor_private/`：华为私有接口与包装层诊断设施。
+  - 每个测试文件首行注释标明扩展/特性名与激活方式，统一复用 `../common/m13_test.h`，新增 shader 必须同步加入 `tests/run_tests.sh`。
+
+## 5. 已知硬件 / 毕昇 / 驱动陷阱（避免重复踩坑）
+
+- **毕昇 LLVM 后端崩溃（必须禁用）**：
+  - `shaderInt64`、`VK_EXT_shader_atomic_float`；
+  - `VK_EXT_shader_demote_to_helper_invocation`：`LLVM ERROR: Cannot select: intrinsic %llvm.hivoyager.helper.mask`（即使仅写 `demote;` 不调 `helperInvocationEXT()` 也崩溃）；
+  - `VK_KHR_shader_terminate_invocation`：`LLVM ERROR: Cannot select: intrinsic %llvm.hivoyager.terminate`。
+- **硬件静默失效**：`logicOp`、`dualSrcBlend`（含 `extendedDynamicState2LogicOp` / `PatchControlPoints`）。
+- **已验证的非 Conformant / 特殊行为**：
+  - `vertexPipelineStoresAndAtomics`：幂等 SSBO 写精确，但 TBDR 下顶点 `atomicAdd` 执行 **2 次**。
+  - `variableMultisampleRate`：0 附件 RP 下直写每像素 `gl_SampleMaskIn[0]` 在 1x（`0x1`）/ 4x（`0xf`）64/64 精确；但片元 `atomicAnd`/`atomicOr` 组合读 `gl_SampleMaskIn` 存在异常。
+  - `VK_KHR_shader_integer_dot_product`：运算结果精确，但原厂 `*Accelerated` 属性均报 `0`。
+  - `VK_EXT_pipeline_creation_cache_control`：图形管线仅改 `colorWriteMask` 时原厂直接复用已编 shader 返回 `VK_SUCCESS`；测批次 miss 需更换 shader stage。
+  - `VK_EXT_vertex_attribute_divisor`：按 Vulkan 规范为 `StepIndex = firstInstance + floor((instanceIndex - firstInstance) / divisor)`（即 `firstInstance + i / divisor`），不是 `floor(instanceIndex / divisor)`。
+  - SNORM→FP16：`GetPhysicalDeviceFormatProperties(2)` 当前无条件映射，`CreateImage` 仅在带 `COLOR_ATTACHMENT` 时映射（已知规范一致性缺口）。
+- **ICD 固定细节**：`vk_icdNegotiateLoaderICDInterfaceVersion` 固定返回 `3`；原厂 `HMI->methods->open("vk0")` 返回结构偏移 `0x88`（第 17 个 qword）为 GIPA。
+
+## 6. 文档分工
+
+- `README.md`：人类用户（原理概述、构建打包、FCL 使用与已知边界）。
+- `AGENTS.md`：AI 代理（硬约束、索引、验证命令、陷阱）。
+- `docs/ARCHITECTURE.md`：逆向结论与实现要点备忘。
+- `tests/README.md`：测试分类树与筛选命令。
+- `LICENSE-NOTICE.md`：MIT 许可与零闭源分发声明。

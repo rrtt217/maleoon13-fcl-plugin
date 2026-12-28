@@ -1,0 +1,15 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) buffer Out {
+    uint sgSize;
+    uint numSg;
+    uint activeCount;
+} outb;
+void main() {
+    atomicAdd(outb.activeCount, 1u);
+    if (gl_LocalInvocationID.x == 0u) {
+        outb.sgSize = gl_SubgroupSize;
+        outb.numSg = gl_NumSubgroups;
+    }
+}

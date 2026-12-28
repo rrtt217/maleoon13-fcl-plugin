@@ -17,7 +17,7 @@ Maleoon 910 的原厂闭源驱动 `vulkan.hvgr_v200.so` 内部包含大量 Vulka
 |---|---|---|
 | 零闭源系统 SP-HAL 直连加载 | `src/vendor_loader.c`、`src/vendor_loader.h` | **v0.2.0+ 默认模式**：APK 不再内置任何华为闭源驱动或系统 `.so`（体积 ~57 KB）；运行时通过三级 `sphal` 命名空间探测 + `open("/vendor/lib64/hw/vulkan.*.so")` + `ANDROID_DLEXT_USE_LIBRARY_FD`（非 `"vulkan."` 虚拟名，避免 FCL hook 递归）直接映射本机原厂驱动与毕昇编译器，并向下兼容本地 `libhvgr_vendor_orig.so` / `M13_VENDOR_LIB` |
 | HMI / GIPA / GDPA 拦截与系统扩展保留 | `src/maleoon_fcl.c` | 保留系统 `libvulkan.so` 的原生 `VK_KHR_swapchain`、`VK_KHR_android_surface` 等 loader 扩展 |
-| 解锁 `apiVersion 1.3.0` 与原厂隐藏扩展/特性 | `src/maleoon_fcl.c` | 解锁全部 15/15 `Vulkan13Features` 及隐藏扩展：`VK_KHR_dynamic_rendering`、`VK_KHR_copy_commands2`、`VK_KHR_maintenance4`、`VK_EXT_extended_dynamic_state`、`VK_EXT_extended_dynamic_state2`、`VK_EXT_private_data`、`VK_EXT_pipeline_creation_cache_control`、`VK_EXT_subgroup_size_control`、`VK_EXT_shader_demote_to_helper_invocation`、`VK_KHR_shader_terminate_invocation`、`VK_KHR_shader_integer_dot_product`、`VK_KHR_zero_initialize_workgroup_memory`、`VK_EXT_image_robustness`、`VK_EXT_tooling_info` 及 core 特性 `variableMultisampleRate`；修复 `Vulkan13Properties::maxBufferSize=0`；补全 KHR/EXT 别名映射 |
+| 解锁 `apiVersion 1.3.0` 与原厂隐藏扩展/特性 | `src/maleoon_fcl.c` | 解锁 13/15 `Vulkan13Features`（已移除导致毕昇 LLVM 崩溃的 `shaderDemoteToHelperInvocation` 与 `shaderTerminateInvocation`）及隐藏扩展：`VK_KHR_dynamic_rendering`、`VK_KHR_copy_commands2`、`VK_KHR_maintenance4`、`VK_EXT_extended_dynamic_state`、`VK_EXT_extended_dynamic_state2`、`VK_EXT_private_data`、`VK_EXT_pipeline_creation_cache_control`、`VK_EXT_subgroup_size_control`、`VK_KHR_shader_integer_dot_product`、`VK_KHR_zero_initialize_workgroup_memory`、`VK_EXT_image_robustness`、`VK_EXT_tooling_info` 及 core 特性 `variableMultisampleRate`；修复 `Vulkan13Properties::maxBufferSize=0`；补全 KHR/EXT 别名映射 |
 | 华为原厂 `super_cache` 磁盘管线缓存 | `src/maleoon_fcl.c` | `vkCreateDevice` 后自动调用原厂 `vkSetDeviceCacheDirHUAWEI` 启用持久化管线缓存（优先 `<app_cache>/m13_vk_cache`，支持 `M13_SHADER_CACHE=0` 关闭或 `M13_SHADER_CACHE_DIR` 覆盖），大幅缩短二次启动与切换光影编译耗时 |
 | 零配置内置异步呈现防闪回（满帧率） | `src/async_present.c`、`src/maleoon_fcl.c` | 直接内置于 `libmaleoon_wrap.so`：跨命名空间自动探测 **SDL3（MC 26.3/26.4+，`SDL.window.android.window`）** 与 **GLFW（`pojav_environ->pojavWindow`）** 的 `ANativeWindow*`，零环境变量/零手动配置自动把 `ANativeWindow::queueBuffer` 移交独立后台 FIFO 线程 `poll(releaseFenceFd)` 完毕后再以 `NO_FENCE(-1)` 提交，消除华为 `latch_unsignaled=1` + `TextureView` 整帧闪回且保持 CPU/GPU 流水线并行（默认开启，可设 `M13_ASYNC_PRESENT=0` 关闭，或 `M13_SYNC_PRESENT=1` 切回同步兜底） |
 | 语义特征码解锁 `vertexPipelineStoresAndAtomics` | `src/vendor_loader.c` (`m13_unlock_vendor_validator`) | 扫描原厂可执行段 `PT_LOAD && PF_X`，按 Vulkan C ABI 偏移（`pEnabledFeatures +0x40`、`Features2.features +0x10` / `pNext +0x8`）+ 同目标 `bl` / `cbnz w0` 进行全局唯一性匹配，仅唯一命中时通过私有 COW 页 `mprotect` 写入 `NOP`（幂等安全，零硬编码偏移；可设 `M13_SKIP_VALIDATOR_PATCH=1` 跳过） |
@@ -82,18 +82,12 @@ maleoon13-fcl-plugin/
 ```
 `tests/redirect_isolated.c` 通过 linker 内部接口创建与 FCL `hook.c` 相同参数的隔离命名空间（`type=3`、`ld_lib_path=NULL`、`default_lib_path=DRIVER_PATH`、`permitted_paths=NULL`）加载插件，并在**不设置 `LD_LIBRARY_PATH`、不预加载外部 mutex shim** 的条件下做真 GPU 测试。
 
-默认以**零闭源模式**运行（`build/driver_path` 中仅放 1 个 `libmaleoon_wrap.so`，不含任何厂商或系统 `.so`），包含 11 项测试：
-1. `test_all`：动态渲染清屏像素精确 + push 多轮与 CB reset 回收。
-2. `test_div`：divisor=2 直接绘制像素精确 + `ResetCommandPool`/`DestroyCommandPool`/`DestroyDevice` 生命周期与显存回收。
-3. `test_push_incr`：push 增量保留（第二次只推 binding 0，binding 1/2 保留）。
-4. `test_div_ind`：divisor=2 下 `vkCmdDrawIndirect` 与非零 `vertexOffset`/`firstInstance` 的 `vkCmdDrawIndexedIndirect` 精确。
-5. `test_vp_loader`：系统 loader 下查询 `vertexPipelineStoresAndAtomics=1` 并成功开启。
-6. `test_fmt_subst`：SNORM 渲染目标替换后含负值采样回读精确 + `pNext` 不可变校验 + 普通 SNORM 贴图保持原生布局。
-7. `test_comp_dump`：compute 批处理编译快速路径 + 混合批次失败回退转储。
-8. `test_vk13_ext`：全部 15/15 Vulkan 1.3 特性（含 `maxBufferSize`、PrivateDataEXT、CacheControl、EDS1+2 动态剔除渲染、`zeroInitializeWorkgroupMemory` 毒化清零、`imageRobustness` 越界回读、`variableMultisampleRate` 1x+4x 零附件绘制）及 `HUAWEI super_cache` 跨 Device 磁盘缓存命中加速。
-9. `test_sync_present`：`vkQueueSignalReleaseImageANDROID` 同步兜底开关双向验证（默认透传 vendor fence，`M13_SYNC_PRESENT=1` 等待完成转 `NO_FENCE`）。
-10. `test_async_present`：隔离 `driverNs` 内 `libmaleoon_wrap.so` 自动跨命名空间发现 SDL3 / `pojav_environ` 窗口、渲染线程非阻塞 `queueBuffer` 移交、后台 FIFO 保序 `NO_FENCE(-1)` 提交及 `vkDestroyDevice` 自动排空还原。
-11. `test_zero_blob`：纯零闭源目录 + 模拟 Android HWUI 预加载 `sphal` 共存验证，校验 `/vendor/lib64/hw/vulkan.hvgr_*.so` 与毕昇编译器映射以及 `pEnabledFeatures`/`Features2` 双路径语义特征码解锁。
+默认以**零闭源模式**运行（`build/driver_path` 中仅放 1 个 `libmaleoon_wrap.so`，不含任何厂商或系统 `.so`），按**激活方式分 5 类、共 23 项**（支持 `./tests/run_tests.sh <分类或关键字>` 筛选，详见 [tests/README.md](tests/README.md)）：
+- `01_loader/`（3 项）：零闭源 `sphal+fd` 加载与 HWUI 共存、`vkQueueSignalReleaseImageANDROID` 同步兜底、`ANativeWindow` 异步防闪回（SDL3 / `pojav_environ` / `cancelBuffer` / 禁用开关）。
+- `02_core_unlocked/`（3 项）：`apiVersion 1.3.0` / `Vulkan13Properties` / `protectedMemory=0` / 13/15 `Vulkan13Features`（`demote`/`terminate` 明确关闭）、`vertexPipelineStoresAndAtomics` 真 GPU 写与 2× TBDR 原子记录、`variableMultisampleRate` 0 附件 1x/4x `gl_SampleMaskIn` 64/64 精确。
+- `03_ext_unlocked/`（12 项，一扩展一文件）：`dynamic_rendering`、`copy_commands2`、`maintenance4`、`synchronization2`（原生+KHR 别名）、`extended_dynamic_state`（含 EDS2）、`private_data`、`pipeline_creation_cache_control`、`subgroup_size_control`、`shader_integer_dot_product`、`zero_initialize_workgroup_memory`、`image_robustness`、`tooling_info`。
+- `04_ext_emulated/`（3 项）：`VK_KHR_push_descriptor` 模拟、`VK_EXT_vertex_attribute_divisor` compute 预展开、SNORM → FP16 透明替代（全 7 格式 + `RenderPass(2)` + `FormatProperties(2)`）。
+- `05_vendor_private/`（2 项）：`HUAWEI super_cache` 跨 Device 缓存与禁用开关、compute 批处理快速路径与失败转储。
 
 若要对**最终打包签名后的 APK 抽出的库**做闭环测试：
 ```sh
@@ -109,5 +103,5 @@ DRIVER_SO_DIR="$PWD/build/apk_extracted" ./tests/run_tests.sh
 - **MC 26.4+**：默认 `preferredGraphicsBackend: "default"` 即自动进入原生 Vulkan，且不启用 `push_descriptor` 与 `dynamic_rendering`（包装层模拟零触发）。
 - **MC 26.2–26.3**：把 `preferredGraphicsBackend` 设为 `"vulkan"`；Iris 需要的 `vertexPipelineStoresAndAtomics` 已由插件解锁。
 - 实测可在 26.4.1 原生 Vulkan 正常出画面的光影：**BSL v10.1.10、photon v1.4、MakeUp-UltraFast 9.6b、Nostalgia v5.1、Sundial-Lite v1.3.0**。
-- **硬件与原厂编译器边界**：不支持伪造硬件缺失的能力，包括光追（无 RT 硬件调度）、FP64（无硬件 fp64）、`logicOp`、`dualSrcBlend`、`shaderInt64`、`VK_EXT_shader_atomic_float`；`maxComputeSharedMemorySize = 32768`（32KB）。部分重型光影若依赖上述桌面端特性或超出毕昇编译器/硬件上限，可能出现编译失败或画面异常。
+- **硬件与原厂编译器边界**：不支持伪造硬件缺失的能力，包括光追（无 RT 硬件调度）、FP64（无硬件 fp64）、`logicOp`、`dualSrcBlend`、`shaderInt64`、`VK_EXT_shader_atomic_float`、`VK_EXT_shader_demote_to_helper_invocation` 与 `VK_KHR_shader_terminate_invocation`（后两者触发毕昇 LLVM 后端崩溃）；`maxComputeSharedMemorySize = 32768`（32KB）。此外 `vertexPipelineStoresAndAtomics` 幂等 SSBO 写正常，但真机 `atomicAdd` 会执行 2 次（已知 TBDR 非 Conformant 行为）；`VK_KHR_shader_integer_dot_product` 运算精确，但原厂 `*Accelerated` 属性报 `0`。部分重型光影若依赖上述桌面端特性或超出毕昇编译器/硬件上限，可能出现编译失败或画面异常。
 - **统一内存压力**：GPU 显存与 JVM 堆共用系统内存，堆分配过大（>3.5GB）叠加超大光影编译峰值可能触发系统 LMK 杀进程。

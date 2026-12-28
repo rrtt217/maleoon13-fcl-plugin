@@ -1,0 +1,34 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D texRG;
+layout(set = 0, binding = 1) uniform usampler2D texRGU;
+layout(set = 0, binding = 2) uniform sampler2D texSN;
+layout(set = 0, binding = 3) uniform sampler2DArray texArr;
+layout(set = 0, binding = 4, rgba8) readonly uniform image2D imgRGBA;
+layout(std430, set = 0, binding = 5) buffer Out {
+    vec4 f[12];
+    uvec4 u[4];
+} outb;
+void main() {
+    // R8G8_UNORM sampled
+    outb.f[0] = texelFetch(texRG, ivec2(1, 1), 0);
+    outb.f[1] = texelFetch(texRG, ivec2(-1, -1), 0);
+    outb.f[2] = texelFetch(texRG, ivec2(999, 999), 0);
+    outb.f[3] = texelFetch(texRG, ivec2(1, 1), 9); // OOB lod
+    // R8G8B8A8_SNORM sampled
+    outb.f[4] = texelFetch(texSN, ivec2(1, 1), 0);
+    outb.f[5] = texelFetch(texSN, ivec2(-1, -1), 0);
+    outb.f[6] = texelFetch(texSN, ivec2(999, 999), 0);
+    // R8G8_UNORM 2D array
+    outb.f[7] = texelFetch(texArr, ivec3(1, 1, 1), 0);
+    outb.f[8] = texelFetch(texArr, ivec3(1, 1, 5), 0); // OOB layer
+    // RGBA8 storage imageLoad
+    outb.f[9]  = imageLoad(imgRGBA, ivec2(1, 1));
+    outb.f[10] = imageLoad(imgRGBA, ivec2(-1, -1));
+    outb.f[11] = imageLoad(imgRGBA, ivec2(999, 999));
+    // R8G8_UINT sampled
+    outb.u[0] = texelFetch(texRGU, ivec2(1, 1), 0);
+    outb.u[1] = texelFetch(texRGU, ivec2(-1, -1), 0);
+    outb.u[2] = texelFetch(texRGU, ivec2(999, 999), 0);
+    outb.u[3] = texelFetch(texRGU, ivec2(1, 1), 9);
+}

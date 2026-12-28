@@ -1,0 +1,24 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x = 1) in;
+layout(std430, set = 0, binding = 0) buffer Out {
+    int  sDotVec;
+    uint uDotVec;
+    int  sDotPacked;
+    uint uDotPacked;
+    int  suDotPacked;
+    int  sDotPackedSat;
+} outb;
+void main() {
+    // sDot: (-1)*2 + 3*(-4) + 5*6 + (-7)*(-8) = -2 - 12 + 30 + 56 = 72
+    outb.sDotPacked    = dotPacked4x8EXT(int(0xf90503ffu), int(0xf806fc02u));
+    // uDot: 1*10 + 2*20 + 3*30 + 4*40 = 10 + 40 + 90 + 160 = 300
+    outb.uDotPacked    = dotPacked4x8EXT(0x04030201u, 0x281e140au);
+    // suDot: (-1)*10 + 2*20 + (-3)*30 + 4*40 = -10 + 40 - 90 + 160 = 100
+    outb.suDotPacked   = dotPacked4x8EXT(int(0x04fd02ffu), 0x281e140au);
+    // sDotAccSat: 0x7ffffff0 + 100 -> saturate to 0x7fffffff
+    outb.sDotPackedSat = dotPacked4x8AccSatEXT(int(0x0a0a0a0au), int(0x02020303u), 0x7ffffff0);
+    // Packed 4x8 also covers vector forms if supported; keep simple direct values here
+    outb.sDotVec = outb.sDotPacked;
+    outb.uDotVec = outb.uDotPacked;
+}

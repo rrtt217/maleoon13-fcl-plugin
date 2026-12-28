@@ -931,8 +931,6 @@ static const UnlockedExt kUnlockedExts[] = {
     { "VK_EXT_private_data", 1 },
     { "VK_EXT_pipeline_creation_cache_control", 3 },
     { "VK_EXT_subgroup_size_control", 2 },
-    { "VK_EXT_shader_demote_to_helper_invocation", 1 },
-    { "VK_KHR_shader_terminate_invocation", 1 },
     { "VK_KHR_shader_integer_dot_product", 1 },
     { "VK_KHR_zero_initialize_workgroup_memory", 1 },
     { "VK_EXT_image_robustness", 1 },
@@ -1036,8 +1034,8 @@ static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceFeatures2(VkPhysicalDevic
             f->pipelineCreationCacheControl = VK_TRUE;
             f->subgroupSizeControl = VK_TRUE;
             f->computeFullSubgroups = VK_TRUE;
-            f->shaderDemoteToHelperInvocation = VK_TRUE;
-            f->shaderTerminateInvocation = VK_TRUE;
+            f->shaderDemoteToHelperInvocation = VK_FALSE; // BiSheng crashes: llvm.hivoyager.helper.mask
+            f->shaderTerminateInvocation = VK_FALSE;      // BiSheng crashes: llvm.hivoyager.terminate
             f->shaderIntegerDotProduct = VK_TRUE;
             f->shaderZeroInitializeWorkgroupMemory = VK_TRUE;
         } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES) {
@@ -1057,9 +1055,9 @@ static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceFeatures2(VkPhysicalDevic
             sf->subgroupSizeControl = VK_TRUE;
             sf->computeFullSubgroups = VK_TRUE;
         } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES) {
-            ((VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures*)b)->shaderDemoteToHelperInvocation = VK_TRUE;
+            ((VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures*)b)->shaderDemoteToHelperInvocation = VK_FALSE;
         } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES) {
-            ((VkPhysicalDeviceShaderTerminateInvocationFeatures*)b)->shaderTerminateInvocation = VK_TRUE;
+            ((VkPhysicalDeviceShaderTerminateInvocationFeatures*)b)->shaderTerminateInvocation = VK_FALSE;
         } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES) {
             ((VkPhysicalDeviceShaderIntegerDotProductFeatures*)b)->shaderIntegerDotProduct = VK_TRUE;
         } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT) {
@@ -1074,6 +1072,8 @@ static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceFeatures2(VkPhysicalDevic
             df->vertexAttributeInstanceRateDivisor = VK_TRUE; df->vertexAttributeInstanceRateZeroDivisor = VK_FALSE;
         } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
             ((VkPhysicalDeviceVulkan11Features*)b)->protectedMemory = VK_FALSE;
+        } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES) {
+            ((VkPhysicalDeviceProtectedMemoryFeatures*)b)->protectedMemory = VK_FALSE;
         }
     }
 }
