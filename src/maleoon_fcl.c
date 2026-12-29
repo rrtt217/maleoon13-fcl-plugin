@@ -360,6 +360,7 @@ static CachedWrite *cw_make_copy(const VkWriteDescriptorSet *src) {
 
 // --- Forward decls ---
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetInstanceProcAddr(VkInstance inst, const char *name);
+static void ensure_loaded(void);
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetDeviceProcAddr(VkDevice dev, const char *name);
 
 static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDescriptorSetLayout(VkDevice dev, const VkDescriptorSetLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorSetLayout *out) {
@@ -1856,6 +1857,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_QueueSignalReleaseImageANDROID(
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetDeviceProcAddr(VkDevice dev, const char *name) {
     if (!name) return NULL;
+    ensure_loaded();
     if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)m13_GetDeviceProcAddr;
     if (!strcmp(name, "vkCreateDescriptorSetLayout")) return (PFN_vkVoidFunction)m13_CreateDescriptorSetLayout;
     if (!strcmp(name, "vkDestroyDescriptorSetLayout")) return (PFN_vkVoidFunction)m13_DestroyDescriptorSetLayout;
@@ -1893,7 +1895,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetDeviceProcAddr(VkDevice d
     PFN_vkVoidFunction dp = div_GetDeviceProcAddr(dev, name);
     if (dp) return dp;
 
-    PFN_vkGetDeviceProcAddr gd = real_gdpa ? real_gdpa : (real_gdpa = (GdpaFn)dlsym(real_lib, "vkGetDeviceProcAddr"));
+    PFN_vkGetDeviceProcAddr gd = real_gdpa ? real_gdpa : (real_lib ? (real_gdpa = (GdpaFn)dlsym(real_lib, "vkGetDeviceProcAddr")) : NULL);
     PFN_vkVoidFunction p = gd ? gd(dev, name) : NULL;
     if (p) return p;
     for (int i = 0; kAliases[i].from; i++) if (!strcmp(name, kAliases[i].from)) return gd ? gd(dev, kAliases[i].to) : NULL;
@@ -1902,6 +1904,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetDeviceProcAddr(VkDevice d
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetInstanceProcAddr(VkInstance inst, const char *name) {
     if (!name) return NULL;
+    ensure_loaded();
     if (inst && !g_real_inst) __sync_val_compare_and_swap(&g_real_inst, 0, (uint64_t)inst);
     if (!strcmp(name, "vkGetInstanceProcAddr") || !strcmp(name, "vk_icdGetInstanceProcAddr")) return (PFN_vkVoidFunction)m13_GetInstanceProcAddr;
     if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)m13_GetDeviceProcAddr;
@@ -1915,6 +1918,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetInstanceProcAddr(VkInstan
     if (!strcmp(name, "vkGetPhysicalDeviceImageFormatProperties")) return (PFN_vkVoidFunction)m13_GetPhysicalDeviceImageFormatProperties;
     if (!strcmp(name, "vkGetPhysicalDeviceImageFormatProperties2") || !strcmp(name, "vkGetPhysicalDeviceImageFormatProperties2KHR")) return (PFN_vkVoidFunction)m13_GetPhysicalDeviceImageFormatProperties2;
     if (!strcmp(name, "vkGetPhysicalDeviceFeatures2") || !strcmp(name, "vkGetPhysicalDeviceFeatures2KHR")) return (PFN_vkVoidFunction)m13_GetPhysicalDeviceFeatures2;
+    if (!real_gipa) return NULL;
     PFN_vkVoidFunction p = real_gipa((VkInstance)inst, name);
     if (!p && !strcmp(name, "vkGetPhysicalDeviceToolPropertiesEXT")) p = real_gipa((VkInstance)inst, "vkGetPhysicalDeviceToolProperties");
     if (!p && g_real_inst && inst != (VkInstance)g_real_inst) {
@@ -1934,52 +1938,87 @@ struct HwModule {
     uint64_t reserved[16];
 } HMI;
 
+#include <pthread.h>
+
+static int my_hal_open(void *mod, const char *id, void **out_dev);
+static void *g_my_hal_methods[8] = { (void*)my_hal_open, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+
+static void load_vendor_once(void) {
+    char src_desc[320] = {0};
+    void *lib = m13_load_vendor_icd((const void *)&m13_GetInstanceProcAddr, src_desc, sizeof(src_desc));
+    if (!lib) {
+        log_msg("[m13] WARNING: vendor ICD lazy load failed\n");
+        return;
+    }
+    GipaFn gipa = (GipaFn)dlsym(lib, "vkGetInstanceProcAddr");
+    GdpaFn gdpa = (GdpaFn)dlsym(lib, "vkGetDeviceProcAddr");
+    void *hmi = dlsym(lib, "HMI");
+    if (!gipa) {
+        log_msg("[m13] WARNING: vendor GIPA missing, keeping ICD unloaded\n");
+        dlclose(lib);
+        return;
+    }
+
+    if (hmi) {
+        memcpy(&HMI, hmi, 64);
+        /* Keep our own methods table so vendor loader calls route through my_hal_open */
+        HMI.methods = g_my_hal_methods;
+    }
+    if (gdpa) __atomic_store_n(&real_gdpa, gdpa, __ATOMIC_RELEASE);
+    __atomic_store_n(&real_gipa, gipa, __ATOMIC_RELEASE);
+    __atomic_store_n(&real_hmi, hmi, __ATOMIC_RELEASE);
+
+    /* Unlock vendor feature validator once per vendor mapping (before publishing real_lib) */
+    Dl_info vdi;
+    if (dladdr((void *)gipa, &vdi) && vdi.dli_fbase) {
+        m13_unlock_vendor_validator(vdi.dli_fbase);
+    }
+
+    __atomic_store_n(&real_lib, lib, __ATOMIC_RELEASE);
+    log_msg("[m13] vendor ICD lazy-loaded and HMI ready\n");
+}
+
+static void ensure_loaded(void) {
+    if (__atomic_load_n(&real_lib, __ATOMIC_ACQUIRE)) return;
+    static pthread_once_t s_vendor_once = PTHREAD_ONCE_INIT;
+    pthread_once(&s_vendor_once, load_vendor_once);
+}
+
 static int my_hal_open(void *mod, const char *id, void **out_dev) {
-    void **methods = *(void***)((char*)real_hmi + 32);
+    (void)mod;
+    ensure_loaded();
+    void *hmi = __atomic_load_n(&real_hmi, __ATOMIC_ACQUIRE);
+    if (!hmi) return -1;
+    void **methods = *(void***)((char*)hmi + 32);
     typedef int (*OpenFn)(void*, const char*, void**);
-    int r = ((OpenFn)methods[0])(mod, id, out_dev);
+    int r = ((OpenFn)methods[0])(hmi, id, out_dev);
     if (r == 0 && out_dev && *out_dev) {
         memcpy(g_vendor_dev_struct, *out_dev, sizeof(g_vendor_dev_struct));
         g_vendor_dev_struct[17] = (uint64_t)m13_GetInstanceProcAddr;
         *out_dev = g_vendor_dev_struct;
-        log_msg("[m13] HAL open ok id=vk0, wrapper GIPA installed\n");
+        log_msg("[m13] HAL open ok, wrapper GIPA installed\n");
     } else {
         char b[128]; int n = snprintf(b, sizeof(b), "[m13] HAL open failed r=%d\n", r); write(2, b, n);
     }
     return r;
 }
 
-static void ensure_loaded(void) {
-    if (real_lib) return;
-    char src_desc[320] = {0};
-    real_lib = m13_load_vendor_icd((const void *)&m13_GetInstanceProcAddr, src_desc, sizeof(src_desc));
-    if (!real_lib) return;
-
-    real_gipa = (GipaFn)dlsym(real_lib, "vkGetInstanceProcAddr");
-    real_gdpa = (GdpaFn)dlsym(real_lib, "vkGetDeviceProcAddr");
-    real_hmi = dlsym(real_lib, "HMI");
-
-    if (real_gipa) {
-        Dl_info vdi;
-        if (dladdr((void *)real_gipa, &vdi) && vdi.dli_fbase) {
-            m13_unlock_vendor_validator(vdi.dli_fbase);
-        }
-    }
-}
-
+/* Constructor MUST NOT load vendor ICD or call android_dlopen_ext/dlopen:
+ * Zalith's loadCustomVulkan loads liblinkerhook.so into a private namespace before
+ * dlopen'ing the driver plugin, and only calls set_handles() AFTER dlopen() returns.
+ * Doing dlopen in our constructor re-enters liblinkerhook before set_handles() and
+ * jumps to a NULL real_android_dlopen_ext pointer. Populate static HMI metadata only. */
 __attribute__((constructor))
 static void m13_init(void) {
-    ensure_loaded();
-    if (real_hmi) {
-        memcpy(&HMI, real_hmi, 64);
-        static void *my_methods[8];
-        memset(my_methods, 0, sizeof(my_methods));
-        my_methods[0] = (void*)my_hal_open;
-        HMI.methods = my_methods;
-        log_msg("[m13] libmaleoon_wrap loaded (HMI ready)\n");
-    } else {
-        log_msg("[m13] WARNING: real_hmi missing!\n");
-    }
+    memset(&HMI, 0, sizeof(HMI));
+    HMI.tag = 0x48574d54u; /* HARDWARE_MODULE_TAG */
+    HMI.mapi = 1;
+    HMI.hapi = 0x100;
+    HMI.id = "vulkan";
+    HMI.name = "HVGR Vulkan Driver";
+    HMI.author = "Huawei Limited";
+    HMI.methods = g_my_hal_methods;
+    log_msg("[m13] libmaleoon_wrap loaded (deferred vendor init)\n");
 }
 
 #include <pthread.h>
