@@ -16,6 +16,9 @@ int main(void) {
     if (m13_init_dev(&ctx, &fDyn, 2, exts, NULL) != 0) return 2;
 
     M13_DP(&ctx, PFN_vkCreateDescriptorSetLayout, vkCreateDescriptorSetLayout);
+    M13_DP(&ctx, PFN_vkCreateDescriptorUpdateTemplate, vkCreateDescriptorUpdateTemplate);
+    M13_DP(&ctx, PFN_vkDestroyDescriptorUpdateTemplate, vkDestroyDescriptorUpdateTemplate);
+    M13_DP(&ctx, PFN_vkUpdateDescriptorSetWithTemplate, vkUpdateDescriptorSetWithTemplate);
     M13_DP(&ctx, PFN_vkGetDescriptorSetLayoutSupport, vkGetDescriptorSetLayoutSupport);
     M13_DP(&ctx, PFN_vkCreatePipelineLayout, vkCreatePipelineLayout);
     M13_DP(&ctx, PFN_vkCreateDescriptorPool, vkCreateDescriptorPool);
@@ -27,6 +30,7 @@ int main(void) {
     M13_DP(&ctx, PFN_vkCmdBindPipeline, vkCmdBindPipeline);
     M13_DP(&ctx, PFN_vkCmdBindDescriptorSets, vkCmdBindDescriptorSets);
     M13_DP(&ctx, PFN_vkCmdPushDescriptorSetKHR, vkCmdPushDescriptorSetKHR);
+    M13_DP(&ctx, PFN_vkCmdPushDescriptorSetWithTemplateKHR, vkCmdPushDescriptorSetWithTemplateKHR);
     M13_DP(&ctx, PFN_vkCmdPushConstants, vkCmdPushConstants);
     M13_DP(&ctx, PFN_vkCmdDispatch, vkCmdDispatch);
     M13_DP(&ctx, PFN_vkCmdDraw, vkCmdDraw);
@@ -112,6 +116,75 @@ int main(void) {
     m13_submit_wait(&ctx);
     if (ov[2] != 207) m13_fail(&ctx, "CB reset recycling");
 
+    /* Part A2: vkCmdPushDescriptorSetWithTemplateKHR (compute + incremental + regular template passthrough) */
+    struct CompPushPayload {
+        uint64_t pad0;
+        VkDescriptorBufferInfo ubo;
+        uint32_t pad1[4]; /* intentional gap to verify entry offset */
+        VkDescriptorBufferInfo ssbo;
+        VkDescriptorImageInfo img;
+    } cPayload;
+    memset(&cPayload, 0, sizeof(cPayload));
+    u1[0] = 4; u1[1] = 3; /* 4*100 + 3 + 7 = 410 */
+    u2[0] = 7; u2[1] = 2; /* 7*100 + 2 + 7 = 709 */
+    cPayload.ubo = ubi1;
+    cPayload.ssbo = sbi;
+    cPayload.img = ii1;
+
+    VkDescriptorUpdateTemplateEntry ctEntries[3] = {
+        { 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, offsetof(struct CompPushPayload, ubo), sizeof(VkDescriptorBufferInfo) },
+        { 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, offsetof(struct CompPushPayload, ssbo), sizeof(VkDescriptorBufferInfo) },
+        { 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, offsetof(struct CompPushPayload, img), sizeof(VkDescriptorImageInfo) },
+    };
+    VkDescriptorUpdateTemplateCreateInfo ctci = {
+        VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO, NULL, 0,
+        3, ctEntries, VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR,
+        VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 1
+    };
+    VkDescriptorUpdateTemplate compTmpl = VK_NULL_HANDLE;
+    if (vkCreateDescriptorUpdateTemplate(ctx.dev, &ctci, NULL, &compTmpl) != VK_SUCCESS || !compTmpl)
+        m13_fail(&ctx, "create push template (compute)");
+
+    /* Partial template: updates ONLY binding 0 to verify incremental cache merge with template */
+    VkDescriptorUpdateTemplateEntry ctPartEntry = {
+        0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, sizeof(VkDescriptorBufferInfo)
+    };
+    VkDescriptorUpdateTemplateCreateInfo ctPartCi = {
+        VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO, NULL, 0,
+        1, &ctPartEntry, VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR,
+        VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 1
+    };
+    VkDescriptorUpdateTemplate compPartTmpl = VK_NULL_HANDLE;
+    if (vkCreateDescriptorUpdateTemplate(ctx.dev, &ctPartCi, NULL, &compPartTmpl) != VK_SUCCESS || !compPartTmpl)
+        m13_fail(&ctx, "create partial push template");
+
+    /* Regular (non-push) template passthrough regression check on set0 */
+    VkDescriptorUpdateTemplateEntry regEntry = { 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0, sizeof(VkDescriptorBufferInfo) };
+    VkDescriptorUpdateTemplateCreateInfo regCi = {
+        VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO, NULL, 0,
+        1, &regEntry, VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+        sl0, VK_PIPELINE_BIND_POINT_COMPUTE, VK_NULL_HANDLE, 0
+    };
+    VkDescriptorUpdateTemplate regTmpl = VK_NULL_HANDLE;
+    if (vkCreateDescriptorUpdateTemplate(ctx.dev, &regCi, NULL, &regTmpl) != VK_SUCCESS || !regTmpl)
+        m13_fail(&ctx, "create regular descriptor update template");
+    vkUpdateDescriptorSetWithTemplate(ctx.dev, set0, regTmpl, &obi);
+
+    m13_begin_cb(&ctx);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set0, 0, NULL);
+    idx = 3;
+    vkCmdPushDescriptorSetWithTemplateKHR(ctx.cb, compTmpl, pl, 1, &cPayload);
+    vkCmdPushConstants(ctx.cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &idx); vkCmdDispatch(ctx.cb, 1, 1, 1);
+    idx = 4;
+    vkCmdPushDescriptorSetWithTemplateKHR(ctx.cb, compPartTmpl, pl, 1, &ubi2);
+    vkCmdPushConstants(ctx.cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &idx); vkCmdDispatch(ctx.cb, 1, 1, 1);
+    m13_submit_wait(&ctx);
+    if (ov[3] != 410 || ov[4] != 709) m13_fail(&ctx, "compute push template / incremental");
+    vkDestroyDescriptorUpdateTemplate(ctx.dev, compTmpl, NULL);
+    vkDestroyDescriptorUpdateTemplate(ctx.dev, compPartTmpl, NULL);
+    vkDestroyDescriptorUpdateTemplate(ctx.dev, regTmpl, NULL);
+
     /* Part B: Graphics pipeline + >32 heap fallback + incompatible bind disturbance */
     VkBuffer ub; VkDeviceMemory um; float *up;
     m13_mk_host_buf(&ctx, 64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &ub, &um, (void **)&up);
@@ -184,7 +257,45 @@ int main(void) {
 
     uint8_t *px = &rbp[(4*8 + 4)*4];
     if (abs((int)px[0]-191)>3 || abs((int)px[1]-191)>3 || abs((int)px[2]-191)>3 || px[3]!=255) m13_fail(&ctx, "gfx/>32 push");
-    printf("[push] comp=(%u,%u,%u) gfx=(%u,%u,%u,%u)\n", ov[0], ov[1], ov[2], px[0], px[1], px[2], px[3]);
+
+    /* Part C: Graphics push descriptor with template (verifies Zink's exact draw path) */
+    struct GfxPushPayload {
+        VkDescriptorBufferInfo ubo;
+        uint64_t gap;
+        VkDescriptorImageInfo img;
+    } gPayload = { { ub, 0, 16 }, 0x12345678ULL, { samp, tv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } };
+    up[0] = 0.0f; up[1] = 0.25f; up[2] = 0.25f; up[3] = 1.0f; /* tex(0.5,0.25,0.75)+ubo(0,0.25,0.25) = (0.5,0.5,1.0) -> (128,128,255,255) */
+    VkDescriptorUpdateTemplateEntry gtEntries[2] = {
+        { 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, offsetof(struct GfxPushPayload, ubo), sizeof(VkDescriptorBufferInfo) },
+        { 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, offsetof(struct GfxPushPayload, img), sizeof(VkDescriptorImageInfo) },
+    };
+    VkDescriptorUpdateTemplateCreateInfo gtci = {
+        VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO, NULL, 0,
+        2, gtEntries, VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR,
+        VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_GRAPHICS, gpl, 0
+    };
+    VkDescriptorUpdateTemplate gfxTmpl = VK_NULL_HANDLE;
+    if (vkCreateDescriptorUpdateTemplate(ctx.dev, &gtci, NULL, &gfxTmpl) != VK_SUCCESS || !gfxTmpl)
+        m13_fail(&ctx, "create push template (graphics)");
+
+    m13_begin_cb(&ctx);
+    brt.srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT; brt.dstAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT; brt.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; brt.newLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &brt);
+    vkCmdBeginRenderingKHR(ctx.cb, &(VkRenderingInfo){VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, {{0,0},{8,8}}, 1, 0, 1, &att});
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gp);
+    vkCmdPushDescriptorSetWithTemplateKHR(ctx.cb, gfxTmpl, gpl, 0, &gPayload);
+    vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+    vkCmdEndRenderingKHR(ctx.cb);
+    brt.srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT; brt.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT; brt.oldLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL; brt.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &brt);
+    vkCmdCopyImageToBuffer(ctx.cb, rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &bic);
+    m13_submit_wait(&ctx);
+    vkDestroyDescriptorUpdateTemplate(ctx.dev, gfxTmpl, NULL);
+
+    uint8_t *px2 = &rbp[(4*8 + 4)*4];
+    if (abs((int)px2[0]-128)>3 || abs((int)px2[1]-128)>3 || abs((int)px2[2]-255)>3 || px2[3]!=255) m13_fail(&ctx, "gfx push template");
+    printf("[push] comp=(%u,%u,%u) tmplComp=(%u,%u) gfx=(%u,%u,%u,%u) tmplGfx=(%u,%u,%u,%u)\n",
+           ov[0], ov[1], ov[2], ov[3], ov[4], px[0], px[1], px[2], px[3], px2[0], px2[1], px2[2], px2[3]);
 
     m13_destroy(&ctx);
     if (ctx.fails) return 10;

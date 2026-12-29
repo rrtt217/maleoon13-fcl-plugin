@@ -37,6 +37,8 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 // Cached real device functions
 static PFN_vkCreateDescriptorSetLayout real_CreateDescriptorSetLayout;
 static PFN_vkDestroyDescriptorSetLayout real_DestroyDescriptorSetLayout;
+static PFN_vkCreateDescriptorUpdateTemplate real_CreateDescriptorUpdateTemplate;
+static PFN_vkDestroyDescriptorUpdateTemplate real_DestroyDescriptorUpdateTemplate;
 static PFN_vkCreatePipelineLayout real_CreatePipelineLayout;
 static PFN_vkDestroyPipelineLayout real_DestroyPipelineLayout;
 static PFN_vkCreateDescriptorPool real_CreateDescriptorPool;
@@ -77,6 +79,10 @@ static void init_dev_funcs(VkDevice dev) {
     if (real_CreateDescriptorSetLayout || !dev) return;
     real_CreateDescriptorSetLayout = (PFN_vkCreateDescriptorSetLayout)dev_proc(dev, "vkCreateDescriptorSetLayout");
     real_DestroyDescriptorSetLayout = (PFN_vkDestroyDescriptorSetLayout)dev_proc(dev, "vkDestroyDescriptorSetLayout");
+    real_CreateDescriptorUpdateTemplate = (PFN_vkCreateDescriptorUpdateTemplate)dev_proc(dev, "vkCreateDescriptorUpdateTemplate");
+    if (!real_CreateDescriptorUpdateTemplate) real_CreateDescriptorUpdateTemplate = (PFN_vkCreateDescriptorUpdateTemplate)dev_proc(dev, "vkCreateDescriptorUpdateTemplateKHR");
+    real_DestroyDescriptorUpdateTemplate = (PFN_vkDestroyDescriptorUpdateTemplate)dev_proc(dev, "vkDestroyDescriptorUpdateTemplate");
+    if (!real_DestroyDescriptorUpdateTemplate) real_DestroyDescriptorUpdateTemplate = (PFN_vkDestroyDescriptorUpdateTemplate)dev_proc(dev, "vkDestroyDescriptorUpdateTemplateKHR");
     real_CreatePipelineLayout = (PFN_vkCreatePipelineLayout)dev_proc(dev, "vkCreatePipelineLayout");
     real_DestroyPipelineLayout = (PFN_vkDestroyPipelineLayout)dev_proc(dev, "vkDestroyPipelineLayout");
     real_CreateDescriptorPool = (PFN_vkCreateDescriptorPool)dev_proc(dev, "vkCreateDescriptorPool");
@@ -189,6 +195,16 @@ typedef struct PipeLayoutRec {
     struct PipeLayoutRec *next;
 } PipeLayoutRec;
 
+typedef struct PushTemplateRec {
+    VkDevice dev;
+    VkPipelineBindPoint bindPoint;
+    VkPipelineLayout pipelineLayout;
+    uint32_t set;
+    uint32_t entryCount;
+    VkDescriptorUpdateTemplateEntry *entries;
+    struct PushTemplateRec *next;
+} PushTemplateRec;
+
 typedef struct DevState {
     VkDevice dev;
     PushPoolNode *pools;
@@ -205,8 +221,10 @@ static inline uint32_t m13_bucket(uint64_t h) {
 static CbState *g_cbs[M13_BUCKETS] = {0};
 static LayoutRec *g_layouts = NULL;
 static PipeLayoutRec *g_pls[M13_BUCKETS] = {0};
+static PushTemplateRec *g_pushTemplates = NULL;
 static DevState *g_devs = NULL;
 static volatile uint32_t g_pushLayoutCount = 0;
+static volatile uint32_t g_pushTemplateCount = 0;
 
 static int bp_index(VkPipelineBindPoint bp) { return (bp == VK_PIPELINE_BIND_POINT_COMPUTE) ? 1 : 0; }
 
@@ -517,6 +535,223 @@ static VKAPI_ATTR void VKAPI_CALL m13_CmdPushDescriptorSetKHR(VkCommandBuffer cb
     real_CmdBindDescriptorSets(cb, bindPoint, pl, set, 1, &realSet, 0, NULL);
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDescriptorUpdateTemplate(
+    VkDevice dev, const VkDescriptorUpdateTemplateCreateInfo *ci,
+    const VkAllocationCallbacks *a, VkDescriptorUpdateTemplate *out) {
+    init_dev_funcs(dev);
+    if (!ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
+    if (ci->templateType == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR) {
+        PushTemplateRec *tr = (PushTemplateRec*)calloc(1, sizeof(PushTemplateRec));
+        if (!tr) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        tr->dev = dev;
+        tr->bindPoint = ci->pipelineBindPoint;
+        tr->pipelineLayout = ci->pipelineLayout;
+        tr->set = ci->set;
+        tr->entryCount = ci->descriptorUpdateEntryCount;
+        if (tr->entryCount > 0 && ci->pDescriptorUpdateEntries) {
+            tr->entries = (VkDescriptorUpdateTemplateEntry*)malloc(
+                sizeof(VkDescriptorUpdateTemplateEntry) * tr->entryCount);
+            if (!tr->entries) { free(tr); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+            memcpy(tr->entries, ci->pDescriptorUpdateEntries,
+                   sizeof(VkDescriptorUpdateTemplateEntry) * tr->entryCount);
+        }
+        pthread_mutex_lock(&g_lock);
+        tr->next = g_pushTemplates;
+        g_pushTemplates = tr;
+        __atomic_add_fetch(&g_pushTemplateCount, 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_lock);
+        *out = (VkDescriptorUpdateTemplate)(uintptr_t)tr;
+        return VK_SUCCESS;
+    }
+    if (!real_CreateDescriptorUpdateTemplate) return VK_ERROR_INITIALIZATION_FAILED;
+    return real_CreateDescriptorUpdateTemplate(dev, ci, a, out);
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_DestroyDescriptorUpdateTemplate(
+    VkDevice dev, VkDescriptorUpdateTemplate tmpl, const VkAllocationCallbacks *a) {
+    if (!tmpl) return;
+    if (__atomic_load_n(&g_pushTemplateCount, __ATOMIC_ACQUIRE) > 0) {
+        pthread_mutex_lock(&g_lock);
+        PushTemplateRec **pp = &g_pushTemplates;
+        while (*pp) {
+            if ((VkDescriptorUpdateTemplate)(uintptr_t)(*pp) == tmpl) {
+                PushTemplateRec *tmp = *pp;
+                *pp = tmp->next;
+                __atomic_sub_fetch(&g_pushTemplateCount, 1, __ATOMIC_RELEASE);
+                pthread_mutex_unlock(&g_lock);
+                free(tmp->entries);
+                free(tmp);
+                return;
+            }
+            pp = &(*pp)->next;
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
+    if (real_DestroyDescriptorUpdateTemplate) real_DestroyDescriptorUpdateTemplate(dev, tmpl, a);
+}
+
+static bool desc_type_is_image(VkDescriptorType dt) {
+    return dt == VK_DESCRIPTOR_TYPE_SAMPLER ||
+           dt == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+           dt == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+           dt == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+           dt == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+}
+
+static bool desc_type_is_buffer(VkDescriptorType dt) {
+    return dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+           dt == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+           dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+           dt == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+}
+
+static bool desc_type_is_texel(VkDescriptorType dt) {
+    return dt == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+           dt == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_CmdPushDescriptorSetWithTemplateKHR(
+    VkCommandBuffer cb, VkDescriptorUpdateTemplate tmpl,
+    VkPipelineLayout pl, uint32_t set, const void *pData) {
+    if (!tmpl || !pData) return;
+    if (__atomic_load_n(&g_pushTemplateCount, __ATOMIC_ACQUIRE) == 0) return;
+
+    VkPipelineBindPoint bindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    uint32_t entryCount = 0;
+    VkDescriptorUpdateTemplateEntry entriesStack[32];
+    VkDescriptorUpdateTemplateEntry *entries = entriesStack;
+
+    pthread_mutex_lock(&g_lock);
+    PushTemplateRec *found = NULL;
+    for (PushTemplateRec *p = g_pushTemplates; p; p = p->next) {
+        if ((VkDescriptorUpdateTemplate)(uintptr_t)p == tmpl) { found = p; break; }
+    }
+    if (found) {
+        bindPoint = found->bindPoint;
+        entryCount = found->entryCount;
+        if (entryCount > 32) {
+            entries = (VkDescriptorUpdateTemplateEntry*)malloc(
+                sizeof(VkDescriptorUpdateTemplateEntry) * entryCount);
+        }
+        if (entries && entryCount > 0 && found->entries) {
+            memcpy(entries, found->entries, sizeof(VkDescriptorUpdateTemplateEntry) * entryCount);
+        } else if (!entries) {
+            entryCount = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (!found || entryCount == 0) {
+        if (entries && entries != entriesStack) free(entries);
+        return;
+    }
+
+    VkWriteDescriptorSet writesStack[32];
+    VkWriteDescriptorSet *writes = (entryCount <= 32)
+        ? writesStack
+        : (VkWriteDescriptorSet*)malloc(sizeof(VkWriteDescriptorSet) * entryCount);
+    if (!writes) {
+        if (entries != entriesStack) free(entries);
+        return;
+    }
+
+    // Track any temporary unpacked arrays (when descriptorCount > 1 with non-contiguous stride)
+    // and inline uniform block pNext nodes.
+    void *tmpAllocsStack[32];
+    void **tmpAllocs = (entryCount <= 32) ? tmpAllocsStack : (void**)malloc(sizeof(void*) * entryCount);
+    uint32_t tmpAllocCount = 0;
+
+    VkWriteDescriptorSetInlineUniformBlock inlineStack[8];
+    VkWriteDescriptorSetInlineUniformBlock *inlineNodes = inlineStack;
+    uint32_t inlineCap = 8, inlineCount = 0;
+    for (uint32_t i = 0; i < entryCount; i++) {
+        if (entries[i].descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) inlineCount++;
+    }
+    if (inlineCount > inlineCap) {
+        inlineNodes = (VkWriteDescriptorSetInlineUniformBlock*)malloc(
+            sizeof(VkWriteDescriptorSetInlineUniformBlock) * inlineCount);
+    }
+    uint32_t inlineIdx = 0;
+
+    uint32_t writeCount = 0;
+    const uint8_t *baseData = (const uint8_t*)pData;
+
+    for (uint32_t i = 0; i < entryCount; i++) {
+        const VkDescriptorUpdateTemplateEntry *e = &entries[i];
+        if (e->descriptorCount == 0) continue;
+        const uint8_t *src = baseData + e->offset;
+
+        VkWriteDescriptorSet *w = &writes[writeCount];
+        memset(w, 0, sizeof(*w));
+        w->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w->dstBinding = e->dstBinding;
+        w->dstArrayElement = e->dstArrayElement;
+        w->descriptorCount = e->descriptorCount;
+        w->descriptorType = e->descriptorType;
+
+        if (desc_type_is_image(e->descriptorType)) {
+            if (e->descriptorCount == 1 || e->stride == sizeof(VkDescriptorImageInfo)) {
+                w->pImageInfo = (const VkDescriptorImageInfo*)src;
+            } else {
+                VkDescriptorImageInfo *arr = (VkDescriptorImageInfo*)malloc(
+                    sizeof(VkDescriptorImageInfo) * e->descriptorCount);
+                if (!arr) continue;
+                for (uint32_t j = 0; j < e->descriptorCount; j++) {
+                    memcpy(&arr[j], src + (size_t)j * e->stride, sizeof(VkDescriptorImageInfo));
+                }
+                w->pImageInfo = arr;
+                if (tmpAllocs) tmpAllocs[tmpAllocCount++] = arr;
+            }
+            writeCount++;
+        } else if (desc_type_is_buffer(e->descriptorType)) {
+            if (e->descriptorCount == 1 || e->stride == sizeof(VkDescriptorBufferInfo)) {
+                w->pBufferInfo = (const VkDescriptorBufferInfo*)src;
+            } else {
+                VkDescriptorBufferInfo *arr = (VkDescriptorBufferInfo*)malloc(
+                    sizeof(VkDescriptorBufferInfo) * e->descriptorCount);
+                if (!arr) continue;
+                for (uint32_t j = 0; j < e->descriptorCount; j++) {
+                    memcpy(&arr[j], src + (size_t)j * e->stride, sizeof(VkDescriptorBufferInfo));
+                }
+                w->pBufferInfo = arr;
+                if (tmpAllocs) tmpAllocs[tmpAllocCount++] = arr;
+            }
+            writeCount++;
+        } else if (desc_type_is_texel(e->descriptorType)) {
+            if (e->descriptorCount == 1 || e->stride == sizeof(VkBufferView)) {
+                w->pTexelBufferView = (const VkBufferView*)src;
+            } else {
+                VkBufferView *arr = (VkBufferView*)malloc(sizeof(VkBufferView) * e->descriptorCount);
+                if (!arr) continue;
+                for (uint32_t j = 0; j < e->descriptorCount; j++) {
+                    memcpy(&arr[j], src + (size_t)j * e->stride, sizeof(VkBufferView));
+                }
+                w->pTexelBufferView = arr;
+                if (tmpAllocs) tmpAllocs[tmpAllocCount++] = arr;
+            }
+            writeCount++;
+        } else if (e->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK && inlineNodes) {
+            VkWriteDescriptorSetInlineUniformBlock *inb = &inlineNodes[inlineIdx++];
+            inb->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK;
+            inb->pNext = NULL;
+            inb->dataSize = e->descriptorCount;
+            inb->pData = src;
+            w->pNext = inb;
+            writeCount++;
+        }
+    }
+
+    if (writeCount > 0) {
+        m13_CmdPushDescriptorSetKHR(cb, bindPoint, pl, set, writeCount, writes);
+    }
+
+    for (uint32_t i = 0; i < tmpAllocCount; i++) free(tmpAllocs[i]);
+    if (tmpAllocs && tmpAllocs != tmpAllocsStack) free(tmpAllocs);
+    if (inlineNodes && inlineNodes != inlineStack) free(inlineNodes);
+    if (writes != writesStack) free(writes);
+    if (entries != entriesStack) free(entries);
+}
+
 static VKAPI_ATTR void VKAPI_CALL m13_CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bindPoint,
                                                             VkPipelineLayout pl, uint32_t firstSet, uint32_t count,
                                                             const VkDescriptorSet *pSets, uint32_t dynCount, const uint32_t *pDyn) {
@@ -669,6 +904,13 @@ static VKAPI_ATTR void VKAPI_CALL m13_DestroyDevice(VkDevice dev, const VkAlloca
             LayoutRec *t = *lp; *lp = t->next; free(t->binds); free(t);
             __atomic_sub_fetch(&g_pushLayoutCount, 1, __ATOMIC_RELEASE);
         } else lp = &(*lp)->next;
+    }
+    PushTemplateRec **tp = &g_pushTemplates;
+    while (*tp) {
+        if ((*tp)->dev == dev) {
+            PushTemplateRec *t = *tp; *tp = t->next; free(t->entries); free(t);
+            __atomic_sub_fetch(&g_pushTemplateCount, 1, __ATOMIC_RELEASE);
+        } else tp = &(*tp)->next;
     }
     bool noDevsLeft = false;
     if (g_first_dev == dev) g_first_dev = g_devs ? g_devs->dev : NULL;
@@ -1565,6 +1807,8 @@ static const struct Alias kAliases[] = {
     { "vkDestroyPrivateDataSlotEXT", "vkDestroyPrivateDataSlot" },
     { "vkSetPrivateDataEXT", "vkSetPrivateData" },
     { "vkGetPrivateDataEXT", "vkGetPrivateData" },
+    // Descriptor Update Template KHR alias
+    { "vkUpdateDescriptorSetWithTemplateKHR", "vkUpdateDescriptorSetWithTemplate" },
     { NULL, NULL }
 };
 
@@ -1615,10 +1859,13 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetDeviceProcAddr(VkDevice d
     if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)m13_GetDeviceProcAddr;
     if (!strcmp(name, "vkCreateDescriptorSetLayout")) return (PFN_vkVoidFunction)m13_CreateDescriptorSetLayout;
     if (!strcmp(name, "vkDestroyDescriptorSetLayout")) return (PFN_vkVoidFunction)m13_DestroyDescriptorSetLayout;
+    if (!strcmp(name, "vkCreateDescriptorUpdateTemplate") || !strcmp(name, "vkCreateDescriptorUpdateTemplateKHR")) return (PFN_vkVoidFunction)m13_CreateDescriptorUpdateTemplate;
+    if (!strcmp(name, "vkDestroyDescriptorUpdateTemplate") || !strcmp(name, "vkDestroyDescriptorUpdateTemplateKHR")) return (PFN_vkVoidFunction)m13_DestroyDescriptorUpdateTemplate;
     if (!strcmp(name, "vkGetDescriptorSetLayoutSupport") || !strcmp(name, "vkGetDescriptorSetLayoutSupportKHR")) return (PFN_vkVoidFunction)m13_GetDescriptorSetLayoutSupport;
     if (!strcmp(name, "vkCreatePipelineLayout")) return (PFN_vkVoidFunction)m13_CreatePipelineLayout;
     if (!strcmp(name, "vkDestroyPipelineLayout")) return (PFN_vkVoidFunction)m13_DestroyPipelineLayout;
     if (!strcmp(name, "vkCmdPushDescriptorSetKHR")) return (PFN_vkVoidFunction)m13_CmdPushDescriptorSetKHR;
+    if (!strcmp(name, "vkCmdPushDescriptorSetWithTemplateKHR") || !strcmp(name, "vkCmdPushDescriptorSetWithTemplate")) return (PFN_vkVoidFunction)m13_CmdPushDescriptorSetWithTemplateKHR;
     if (!strcmp(name, "vkCmdBindDescriptorSets")) return (PFN_vkVoidFunction)m13_CmdBindDescriptorSets;
     if (!strcmp(name, "vkAllocateCommandBuffers")) return (PFN_vkVoidFunction)m13_AllocateCommandBuffers;
     if (!strcmp(name, "vkFreeCommandBuffers")) return (PFN_vkVoidFunction)m13_FreeCommandBuffers;
