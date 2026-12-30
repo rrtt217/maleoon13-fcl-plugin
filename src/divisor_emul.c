@@ -21,8 +21,10 @@ static pthread_mutex_t g_dlock = PTHREAD_MUTEX_INITIALIZER;
 typedef struct DivRule { uint32_t binding; uint32_t divisor; uint32_t stride; } DivRule;
 typedef struct PipeDiv {
     VkDevice dev;
-    VkPipeline pipe;
+    VkPipeline pipe;          /* primary: native HW divisor when hwDivSupported, else divisor=1 */
+    VkPipeline fallbackPipe;  /* fallback divisor=1 pipeline (only when hwDivSupported) */
     int ruleCount;
+    bool hwDivSupported;      /* true if all instance divisors >= 1 (HW handles firstInstance==0 natively) */
     DivRule rules[MAX_DIV_RULES];
     struct PipeDiv *next;
 } PipeDiv;
@@ -319,7 +321,9 @@ static SliceRes slice_for_draw(VkDevice dev, DivCb *dc, DevDiv *dd, VkDeviceSize
     return res;
 }
 
-static int copy_pipe_div_rules(VkPipeline p, DivRule *outRules) {
+static int copy_pipe_div_info(VkPipeline p, DivRule *outRules, VkPipeline *outFallback, bool *outHwDiv) {
+    if (outFallback) *outFallback = VK_NULL_HANDLE;
+    if (outHwDiv) *outHwDiv = false;
     if (__atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) == 0) return 0;
     uint32_t b = div_bucket((uint64_t)(uintptr_t)p);
     int cnt = 0;
@@ -329,6 +333,8 @@ static int copy_pipe_div_rules(VkPipeline p, DivRule *outRules) {
             cnt = pd->ruleCount;
             if (cnt > MAX_DIV_RULES) cnt = MAX_DIV_RULES;
             if (cnt > 0) memcpy(outRules, pd->rules, sizeof(DivRule) * (size_t)cnt);
+            if (outFallback) *outFallback = pd->fallbackPipe;
+            if (outHwDiv) *outHwDiv = pd->hwDivSupported;
             break;
         }
     }
@@ -402,11 +408,19 @@ static size_t known_gp_pnext_size(VkStructureType st) {
     }
 }
 
+struct HwDivSlot {
+    VkPipelineVertexInputStateCreateInfo hwVis;
+    VkPipelineVertexInputDivisorStateCreateInfoEXT hwDivCi;
+    VkVertexInputBindingDivisorDescriptionEXT hwDivs[32];
+    bool hwDivSupported;
+};
+
 VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *cis, const VkAllocationCallbacks *a, VkPipeline *out) {
     load_dev_procs(dev);
     if (!cis || !r_cgp) return VK_ERROR_INITIALIZATION_FAILED;
     VkGraphicsPipelineCreateInfo *localCis = NULL;
     VkPipelineVertexInputStateCreateInfo *localVis = NULL;
+    struct HwDivSlot *hwSlots = NULL;
     int *hasDiv = NULL;
     int *hasPipeFmt = NULL;
     VkPipelineVertexInputDivisorStateCreateInfoEXT *divInfos = NULL;
@@ -439,6 +453,7 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
     if (anyDiv || anyPipeFmt) {
         localCis = (VkGraphicsPipelineCreateInfo*)malloc(sizeof(VkGraphicsPipelineCreateInfo) * n);
         localVis = (VkPipelineVertexInputStateCreateInfo*)calloc(n, sizeof(VkPipelineVertexInputStateCreateInfo));
+        hwSlots = (struct HwDivSlot*)calloc(n, sizeof(struct HwDivSlot));
         hasDiv = (int*)calloc(n, sizeof(int));
         hasPipeFmt = (int*)calloc(n, sizeof(int));
         divInfos = (VkPipelineVertexInputDivisorStateCreateInfoEXT*)calloc(n, sizeof(VkPipelineVertexInputDivisorStateCreateInfoEXT));
@@ -515,14 +530,55 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
                     if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT) {
                         divInfos[i] = *(const VkPipelineVertexInputDivisorStateCreateInfoEXT*)b;
                         hasDiv[i] = 1;
+                        /* Stripped state (divisor=1) for fallbackPipe or divisor==0 pipelines */
                         localVis[i] = *vis;
-                        // Only drop divisor node; if it's the head, skip directly to its pNext
-                        if (vis->pNext == (const void*)b) {
-                            localVis[i].pNext = divInfos[i].pNext;
-                        } else {
-                            localVis[i].pNext = divInfos[i].pNext;
+                        localVis[i].pNext = divInfos[i].pNext;
+
+                        /* Check whether HW native divisor can be used:
+                         * Vendor driver (0x136d60) uses GLES divisor semantics:
+                         *   divisor == 0 -> VK_VERTEX_INPUT_RATE_VERTEX (per-vertex)
+                         *   divisor >= 1 -> VK_VERTEX_INPUT_RATE_INSTANCE (per-instance)
+                         * and mistakenly initializes ALL bindings (including VERTEX_RATE) to 1!
+                         * Injecting {binding, 0} for every VERTEX_RATE binding makes HW divisor
+                         * 100% exact for firstInstance==0 when all instance divisors >= 1.
+                         * If any instance binding requests Vulkan divisor==0, fall back to compute. */
+                        bool hasZeroInstDiv = false;
+                        bool anyNonOne = false;
+                        const VkVertexInputBindingDescription *bds = vis->pVertexBindingDescriptions;
+                        uint32_t bdCount = vis->vertexBindingDescriptionCount;
+                        const VkVertexInputBindingDivisorDescriptionEXT *dd = divInfos[i].pVertexBindingDivisors;
+                        uint32_t divCount = divInfos[i].vertexBindingDivisorCount;
+                        for (uint32_t k = 0; k < divCount; k++) {
+                            if (dd[k].divisor == 0) hasZeroInstDiv = true;
+                            if (dd[k].divisor != 1) anyNonOne = true;
                         }
-                        localCis[i].pVertexInputState = &localVis[i];
+                        if (anyNonOne && !hasZeroInstDiv && bdCount <= 32) {
+                            struct HwDivSlot *hs = &hwSlots[i];
+                            uint32_t hc = 0;
+                            for (uint32_t j = 0; j < bdCount && hc < 32; j++) {
+                                uint32_t dval = 0;
+                                if (bds[j].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE) {
+                                    dval = 1;
+                                    for (uint32_t k = 0; k < divCount; k++) {
+                                        if (dd[k].binding == bds[j].binding) { dval = dd[k].divisor; break; }
+                                    }
+                                }
+                                hs->hwDivs[hc].binding = bds[j].binding;
+                                hs->hwDivs[hc].divisor = dval;
+                                hc++;
+                            }
+                            hs->hwDivCi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT;
+                            hs->hwDivCi.pNext = divInfos[i].pNext;
+                            hs->hwDivCi.vertexBindingDivisorCount = hc;
+                            hs->hwDivCi.pVertexBindingDivisors = hs->hwDivs;
+                            hs->hwVis = *vis;
+                            hs->hwVis.pNext = &hs->hwDivCi;
+                            hs->hwDivSupported = true;
+                            localCis[i].pVertexInputState = &hs->hwVis;
+                        } else {
+                            /* divisor==0 or >32 bindings or all divisor==1: strip divisor node */
+                            localCis[i].pVertexInputState = &localVis[i];
+                        }
                         break;
                     }
                 }
@@ -539,6 +595,7 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
                 PipeDiv *pd = (PipeDiv*)calloc(1, sizeof(PipeDiv));
                 pd->dev = dev;
                 pd->pipe = out[i];
+                pd->hwDivSupported = hwSlots[i].hwDivSupported;
                 const VkVertexInputBindingDescription *bds = cis[i].pVertexInputState ? cis[i].pVertexInputState->pVertexBindingDescriptions : NULL;
                 uint32_t bdCount = cis[i].pVertexInputState ? cis[i].pVertexInputState->vertexBindingDescriptionCount : 0;
                 uint32_t divCount = divInfos[i].vertexBindingDivisorCount;
@@ -547,11 +604,56 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
                     if (dd[k].divisor == 1 || dd[k].binding >= 32) continue;
                     uint32_t stride = 0;
                     for (uint32_t j = 0; j < bdCount; j++) if (bds[j].binding == dd[k].binding) { stride = bds[j].stride; break; }
-                    if (stride == 0 || (stride % 4) != 0) continue;
+                    if (stride == 0) continue;
+                    if (!pd->hwDivSupported && (stride % 4) != 0) continue;
                     DivRule *rl = &pd->rules[pd->ruleCount++];
                     rl->binding = dd[k].binding; rl->divisor = dd[k].divisor; rl->stride = stride;
                 }
                 if (pd->ruleCount > 0) {
+                    if (pd->hwDivSupported) {
+                        /* Build fallback divisor=1 pipeline while caller's ShaderModule/RenderPass are alive.
+                         * Strip any VkPipelineCreationFeedbackCreateInfo from fbCi.pNext so the internal
+                         * fallback build never clobbers the caller's feedback for the primary pipeline. */
+                        VkGraphicsPipelineCreateInfo fbCi = localCis[i];
+                        fbCi.flags &= ~(VkPipelineCreateFlags)VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+                        fbCi.pVertexInputState = &localVis[i];
+                        void *fbPrefixAllocs[8];
+                        int fbPrefixCount = 0;
+                        const VkBaseInStructure *fbNode = NULL;
+                        for (const VkBaseInStructure *b = (const VkBaseInStructure*)fbCi.pNext; b; b = (const VkBaseInStructure*)b->pNext) {
+                            if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) { fbNode = b; break; }
+                        }
+                        if (fbNode) {
+                            if (fbCi.pNext == (const void*)fbNode) {
+                                fbCi.pNext = fbNode->pNext;
+                            } else {
+                                bool allKnown = true;
+                                for (const VkBaseInStructure *b = (const VkBaseInStructure*)fbCi.pNext; b && b != fbNode; b = (const VkBaseInStructure*)b->pNext) {
+                                    if (known_gp_pnext_size(b->sType) == 0 || fbPrefixCount >= 8) { allKnown = false; break; }
+                                }
+                                if (allKnown) {
+                                    VkBaseOutStructure *prev = NULL;
+                                    fbCi.pNext = NULL;
+                                    for (const VkBaseInStructure *b = (const VkBaseInStructure*)localCis[i].pNext; b && b != fbNode; b = (const VkBaseInStructure*)b->pNext) {
+                                        size_t sz = known_gp_pnext_size(b->sType);
+                                        VkBaseOutStructure *cp = (VkBaseOutStructure*)malloc(sz);
+                                        memcpy(cp, b, sz);
+                                        cp->pNext = NULL;
+                                        fbPrefixAllocs[fbPrefixCount++] = cp;
+                                        if (prev) prev->pNext = cp; else fbCi.pNext = cp;
+                                        prev = cp;
+                                    }
+                                    if (prev) prev->pNext = (VkBaseOutStructure*)(uintptr_t)fbNode->pNext;
+                                    else fbCi.pNext = fbNode->pNext;
+                                }
+                            }
+                        }
+                        VkPipeline fbPipe = VK_NULL_HANDLE;
+                        if (r_cgp(dev, cache, 1, &fbCi, a, &fbPipe) == VK_SUCCESS) {
+                            pd->fallbackPipe = fbPipe;
+                        }
+                        for (int k = 0; k < fbPrefixCount; k++) free(fbPrefixAllocs[k]);
+                    }
                     uint32_t b = div_bucket((uint64_t)(uintptr_t)pd->pipe);
                     pthread_mutex_lock(&g_dlock);
                     pd->next = g_pipes[b]; g_pipes[b] = pd;
@@ -562,19 +664,22 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
         }
         for (uint32_t i = 0; i < n; i++) free(rcCopies[i].dynFmtArr);
         for (uint32_t i = 0; i < extraAllocCount; i++) free(extraAlloc[i]);
-        free(localCis); free(localVis); free(hasDiv); free(hasPipeFmt); free(divInfos); free(rcCopies); free(extraAlloc);
+        free(localCis); free(localVis); free(hwSlots); free(hasDiv); free(hasPipeFmt); free(divInfos); free(rcCopies); free(extraAlloc);
     }
     return r;
 }
 
 void div_DestroyPipeline(VkDevice dev, VkPipeline p, const VkAllocationCallbacks *a) {
+    VkPipeline fbPipe = VK_NULL_HANDLE;
     if (__atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) > 0) {
         uint32_t b = div_bucket((uint64_t)(uintptr_t)p);
         pthread_mutex_lock(&g_dlock);
         PipeDiv **pp = &g_pipes[b];
         while (*pp) {
             if ((*pp)->pipe == p) {
-                PipeDiv *t = *pp; *pp = t->next; free(t);
+                PipeDiv *t = *pp; *pp = t->next;
+                fbPipe = t->fallbackPipe;
+                free(t);
                 __atomic_sub_fetch(&g_divPipeCount, 1, __ATOMIC_RELEASE);
                 break;
             }
@@ -583,6 +688,7 @@ void div_DestroyPipeline(VkDevice dev, VkPipeline p, const VkAllocationCallbacks
         pthread_mutex_unlock(&g_dlock);
     }
     load_dev_procs(dev);
+    if (fbPipe && r_dp) r_dp(dev, fbPipe, a);
     if (r_dp) r_dp(dev, p, a);
 }
 
@@ -721,10 +827,13 @@ static void record_direct_draw(VkCommandBuffer cb, uint32_t instanceCount, uint3
     if (dev) load_dev_procs(dev);
 
     DivRule rules[MAX_DIV_RULES];
-    int ruleCount = (dc && dc->curPipe) ? copy_pipe_div_rules(dc->curPipe, rules) : 0;
+    VkPipeline fallbackPipe = VK_NULL_HANDLE;
+    bool hwDiv = false;
+    int ruleCount = (dc && dc->curPipe) ? copy_pipe_div_info(dc->curPipe, rules, &fallbackPipe, &hwDiv) : 0;
     if (dc) __sync_fetch_and_add(&g_m13_stats[indexed ? 7 : 6], 1);
 
-    if (ruleCount == 0 || !dc) {
+    /* Fast path: no divisor rules, or HW-supported divisor with firstInstance == 0 (0 compute, 0 barrier!) */
+    if (ruleCount == 0 || !dc || (hwDiv && firstInstance == 0)) {
         if (indexed) { if (r_cdi) r_cdi(cb, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance); }
         else { if (r_cd) r_cd(cb, vertexCount, instanceCount, firstVertex, firstInstance); }
         return;
@@ -733,16 +842,17 @@ static void record_direct_draw(VkCommandBuffer cb, uint32_t instanceCount, uint3
     DevDiv *dd = get_ddev(dev, true);
     uint32_t qf = lookup_pool_qf(dev, dc->pool);
     bool expandedAny = false;
+    bool swappedPipe = false;
     uint32_t origBindCount = 0;
     uint32_t origBindings[MAX_DIV_RULES];
     VkBuffer origBufs[MAX_DIV_RULES];
     VkDeviceSize origOffs[MAX_DIV_RULES];
 
-    if (dd && ensure_div_pipeline(dev, dd, qf) && dd->pipe && instanceCount > 0 && begin_exp_cb(dev, dc, dd)) {
+    if ((!hwDiv || fallbackPipe) && dd && ensure_div_pipeline(dev, dd, qf) && dd->pipe && instanceCount > 0 && begin_exp_cb(dev, dc, dd)) {
         for (int k = 0; k < ruleCount; k++) {
             DivRule *rl = &rules[k];
             uint32_t b = rl->binding;
-            if (b >= 32 || !dc->boundBufs[b]) { __sync_fetch_and_add(&g_m13_stats[12], 1); continue; }
+            if (b >= 32 || !dc->boundBufs[b] || (rl->stride % 4) != 0) { __sync_fetch_and_add(&g_m13_stats[12], 1); continue; }
             VkBuffer bOut = VK_NULL_HANDLE; VkDeviceSize oOut = 0;
             if (do_expansion_for_binding(dev, dc, dd, rl, 0, (uint32_t)(dc->boundOffs[b] & 0xffffffffu), 0, VK_NULL_HANDLE, 0, 0, 1, firstInstance, instanceCount, &oOut, &bOut)) {
                 r_cbvb(cb, b, 1, &bOut, &oOut);
@@ -754,15 +864,24 @@ static void record_direct_draw(VkCommandBuffer cb, uint32_t instanceCount, uint3
                 dc->expTaskCount++;
             }
         }
-        if (expandedAny) __sync_fetch_and_add(&g_m13_stats[10], 1);
+        if (expandedAny) {
+            if (hwDiv && fallbackPipe) {
+                r_cbp(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, fallbackPipe);
+                swappedPipe = true;
+            }
+            __sync_fetch_and_add(&g_m13_stats[10], 1);
+        }
     }
 
     if (indexed) { if (r_cdi) r_cdi(cb, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance); }
     else { if (r_cd) r_cd(cb, vertexCount, instanceCount, firstVertex, firstInstance); }
 
-    // Restore original app vertex bindings so subsequent draws without divisor are not polluted
+    // Restore original app vertex bindings & HW divisor pipeline so subsequent draws are not polluted
     for (uint32_t j = 0; j < origBindCount; j++) {
         r_cbvb(cb, origBindings[j], 1, &origBufs[j], &origOffs[j]);
+    }
+    if (swappedPipe) {
+        r_cbp(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, dc->curPipe);
     }
 }
 
@@ -783,8 +902,10 @@ static void record_indirect_draw(VkCommandBuffer cb, VkBuffer indBuf, VkDeviceSi
         return;
     }
     DivRule rules[MAX_DIV_RULES];
-    int ruleCount = dc->curPipe ? copy_pipe_div_rules(dc->curPipe, rules) : 0;
-    if (ruleCount == 0 || drawCount == 0 || (stride % 4 != 0)) {
+    VkPipeline fallbackPipe = VK_NULL_HANDLE;
+    bool hwDiv = false;
+    int ruleCount = dc->curPipe ? copy_pipe_div_info(dc->curPipe, rules, &fallbackPipe, &hwDiv) : 0;
+    if (ruleCount == 0 || (hwDiv && !fallbackPipe) || drawCount == 0 || (stride % 4 != 0)) {
         if (indexed && r_cdi_ind) r_cdi_ind(cb, indBuf, indOffset, drawCount, stride);
         else if (!indexed && r_cd_ind) r_cd_ind(cb, indBuf, indOffset, drawCount, stride);
         return;
@@ -800,10 +921,11 @@ static void record_indirect_draw(VkCommandBuffer cb, VkBuffer indBuf, VkDeviceSi
     uint32_t origBindings[MAX_DIV_RULES], origCount = 0;
     VkBuffer origBufs[MAX_DIV_RULES]; VkDeviceSize origOffs[MAX_DIV_RULES];
     bool expandedAny = false;
+    bool swappedPipe = false;
     for (int k = 0; k < ruleCount; k++) {
         DivRule *rl = &rules[k];
         uint32_t b = rl->binding;
-        if (b >= 32 || !dc->boundBufs[b]) { __sync_fetch_and_add(&g_m13_stats[12], 1); continue; }
+        if (b >= 32 || !dc->boundBufs[b] || (rl->stride % 4) != 0) { __sync_fetch_and_add(&g_m13_stats[12], 1); continue; }
         VkBuffer bOut = VK_NULL_HANDLE; VkDeviceSize oOut = 0;
         if (do_expansion_for_binding(dev, dc, dd, rl, 0, (uint32_t)(dc->boundOffs[b] & 0xffffffffu), indexed ? 2u : 1u, indBuf, (uint32_t)(indOffset & 0xffffffffu), stride / 4, drawCount, 0, 0, &oOut, &bOut)) {
             r_cbvb(cb, b, 1, &bOut, &oOut);
@@ -815,13 +937,22 @@ static void record_indirect_draw(VkCommandBuffer cb, VkBuffer indBuf, VkDeviceSi
             dc->expTaskCount++;
         }
     }
-    if (expandedAny) __sync_fetch_and_add(&g_m13_stats[11], 1);
+    if (expandedAny) {
+        if (hwDiv && fallbackPipe) {
+            r_cbp(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, fallbackPipe);
+            swappedPipe = true;
+        }
+        __sync_fetch_and_add(&g_m13_stats[11], 1);
+    }
 
     if (indexed) { if (r_cdi_ind) r_cdi_ind(cb, indBuf, indOffset, drawCount, stride); }
     else { if (r_cd_ind) r_cd_ind(cb, indBuf, indOffset, drawCount, stride); }
 
     for (uint32_t j = 0; j < origCount; j++) {
         r_cbvb(cb, origBindings[j], 1, &origBufs[j], &origOffs[j]);
+    }
+    if (swappedPipe) {
+        r_cbp(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, dc->curPipe);
     }
 }
 
@@ -1016,6 +1147,7 @@ void div_on_destroy_device(VkDevice dev) {
     }
     while (deadPipes) {
         PipeDiv *nx = deadPipes->next;
+        if (deadPipes->fallbackPipe && r_dp) r_dp(dev, deadPipes->fallbackPipe, NULL);
         free(deadPipes);
         deadPipes = nx;
     }

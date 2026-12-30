@@ -1,0 +1,9 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform samplerBuffer uTexelIn;
+layout(set = 0, binding = 1, rgba32f) writeonly uniform imageBuffer uTexelOut;
+void main() {
+    int idx = int(gl_GlobalInvocationID.x);
+    vec4 v = texelFetch(uTexelIn, idx);
+    imageStore(uTexelOut, idx, v * vec4(2.0, 3.0, 4.0, 5.0) + vec4(1.0, 2.0, 3.0, 4.0));
+}

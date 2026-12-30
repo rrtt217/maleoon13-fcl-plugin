@@ -1178,6 +1178,9 @@ static const UnlockedExt kUnlockedExts[] = {
     { "VK_KHR_zero_initialize_workgroup_memory", 1 },
     { "VK_EXT_image_robustness", 1 },
     { "VK_EXT_tooling_info", 1 },
+    { "VK_KHR_format_feature_flags2", 2 },
+    { "VK_EXT_pipeline_creation_feedback", 1 },
+    { "VK_EXT_texel_buffer_alignment", 1 },
 };
 
 static bool is_unlocked_ext(const char *n) {
@@ -1312,7 +1315,9 @@ static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceFeatures2(VkPhysicalDevic
             ef2->extendedDynamicState2PatchControlPoints = VK_FALSE;
         } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT) {
             VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT *df = (VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT*)b;
-            df->vertexAttributeInstanceRateDivisor = VK_TRUE; df->vertexAttributeInstanceRateZeroDivisor = VK_FALSE;
+            df->vertexAttributeInstanceRateDivisor = VK_TRUE; df->vertexAttributeInstanceRateZeroDivisor = VK_TRUE;
+        } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT) {
+            ((VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT*)b)->texelBufferAlignment = VK_TRUE;
         } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
             ((VkPhysicalDeviceVulkan11Features*)b)->protectedMemory = VK_FALSE;
         } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES) {
@@ -1588,6 +1593,7 @@ static size_t known_struct_size(VkStructureType st) {
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT: return sizeof(VkPhysicalDeviceRobustness2FeaturesEXT);
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT: return sizeof(VkPhysicalDeviceExtendedDynamicStateFeaturesEXT);
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT: return sizeof(VkPhysicalDeviceExtendedDynamicState2FeaturesEXT);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT: return sizeof(VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT);
         default: return 0;
     }
 }
@@ -1599,7 +1605,8 @@ static bool dev_pnext_needs_rewrite(VkStructureType st) {
            st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR ||
            st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR ||
            st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES ||
-           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
+           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT ||
+           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
 }
 
 static void m13_enable_huawei_shader_cache(VkDevice dev) {
@@ -1691,8 +1698,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDevice(VkPhysicalDevice pd, cons
         const VkBaseInStructure *tailAfter = NULL;
         local.pNext = NULL;
         for (const VkBaseInStructure *cur = (const VkBaseInStructure*)ci->pNext; cur && ns < 64; cur = (const VkBaseInStructure*)cur->pNext) {
-            if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT) {
-                // Strip emulated divisor feature struct so vendor driver does not reject it
+            if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT ||
+                cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT) {
+                // Strip feature structs whose vendor stubs return VK_FALSE so vkCreateDevice does not reject them
                 if (cur == lastMut) { tailAfter = (const VkBaseInStructure*)cur->pNext; break; }
                 continue;
             }

@@ -1,4 +1,4 @@
-/* Extension: VK_EXT_vertex_attribute_divisor | Activation: compute-shader pre-expansion emulation */
+/* Extension: VK_EXT_vertex_attribute_divisor | Activation: HW-first (firstInstance==0, VERTEX_RATE=0 fix) + compute fallback (firstInstance>0 / indirect / divisor==0) */
 #include "../common/m13_test.h"
 
 int main(void) {
@@ -9,10 +9,10 @@ int main(void) {
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT df = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT };
     VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &df };
     ctx.vkGetPhysicalDeviceFeatures2(ctx.pd, &f2);
-    if (!df.vertexAttributeInstanceRateDivisor) { m13_fail(&ctx, "feature missing"); return 1; }
+    if (!df.vertexAttributeInstanceRateDivisor || !df.vertexAttributeInstanceRateZeroDivisor) { m13_fail(&ctx, "feature missing"); return 1; }
 
     /* Pass VertexAttributeDivisorFeaturesEXT in pNext to exercise stripping path */
-    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT reqDiv = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT, NULL, VK_TRUE, VK_FALSE };
+    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT reqDiv = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT, NULL, VK_TRUE, VK_TRUE };
     VkPhysicalDeviceDynamicRenderingFeaturesKHR reqDyn = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR, &reqDiv, VK_TRUE };
     const char *exts[] = { "VK_KHR_dynamic_rendering", "VK_EXT_vertex_attribute_divisor" };
     if (m13_init_dev(&ctx, &reqDyn, 2, exts, NULL) != 0) return 2;
@@ -142,18 +142,24 @@ int main(void) {
     VkPipelineShaderStageCreateInfo stM[2]={{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,NULL,0,VK_SHADER_STAGE_VERTEX_BIT,vM,"main"},{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,NULL,0,VK_SHADER_STAGE_FRAGMENT_BIT,fM,"main"}};
     VkVertexInputBindingDescription vbdM[3]={{0,8,VK_VERTEX_INPUT_RATE_VERTEX},{1,8,VK_VERTEX_INPUT_RATE_INSTANCE},{2,16,VK_VERTEX_INPUT_RATE_INSTANCE}};
     VkVertexInputAttributeDescription vadM[3]={{0,0,VK_FORMAT_R32G32_SFLOAT,0},{1,1,VK_FORMAT_R32G32_SFLOAT,0},{2,2,VK_FORMAT_R32G32B32A32_SFLOAT,0}};
-    VkVertexInputBindingDivisorDescriptionEXT dDual[2]={{1,2},{2,3}}, d128[2]={{1,128},{2,1}};
+    VkVertexInputBindingDivisorDescriptionEXT dDual[2]={{1,2},{2,3}}, d128[2]={{1,128},{2,1}}, dZero[2]={{1,0},{2,0}}, dNpot[2]={{1,5},{2,7}};
     VkPipelineVertexInputDivisorStateCreateInfoEXT dsDual={VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT,NULL,2,dDual};
     VkPipelineVertexInputDivisorStateCreateInfoEXT ds128={VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT,NULL,2,d128};
+    VkPipelineVertexInputDivisorStateCreateInfoEXT dsZero={VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT,NULL,2,dZero};
+    VkPipelineVertexInputDivisorStateCreateInfoEXT dsNpot={VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT,NULL,2,dNpot};
     VkPipelineVertexInputStateCreateInfo visDual={VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,&dsDual,0,3,vbdM,3,vadM};
     VkPipelineVertexInputStateCreateInfo vis128={VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,&ds128,0,3,vbdM,3,vadM};
+    VkPipelineVertexInputStateCreateInfo visZero={VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,&dsZero,0,3,vbdM,3,vadM};
+    VkPipelineVertexInputStateCreateInfo visNpot={VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,&dsNpot,0,3,vbdM,3,vadM};
     VkPipelineVertexInputStateCreateInfo visPlain={VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,NULL,0,3,vbdM,3,vadM};
     VkViewport vpp={0,0,64,64,0,1}; VkRect2D scc={{0,0},{64,64}};
     VkPipelineViewportStateCreateInfo vpS={VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,NULL,0,1,&vpp,1,&scc};
     VkGraphicsPipelineCreateInfo gciM={VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,NULL,0,2,stM,&visDual,&ia,NULL,&vpS,&rs,&ms,NULL,&cbs,NULL,pl,rp,0,0,-1};
-    VkPipeline pDual, p128, pPlain;
+    VkPipeline pDual, p128, pZero, pNpot, pPlain;
     vkCreateGraphicsPipelines(ctx.dev,0,1,&gciM,NULL,&pDual);
     gciM.pVertexInputState=&vis128; vkCreateGraphicsPipelines(ctx.dev,0,1,&gciM,NULL,&p128);
+    gciM.pVertexInputState=&visZero; vkCreateGraphicsPipelines(ctx.dev,0,1,&gciM,NULL,&pZero);
+    gciM.pVertexInputState=&visNpot; vkCreateGraphicsPipelines(ctx.dev,0,1,&gciM,NULL,&pNpot);
     gciM.pVertexInputState=&visPlain; vkCreateGraphicsPipelines(ctx.dev,0,1,&gciM,NULL,&pPlain);
 
     VkClearValue cv={{{0,0,0,1}}}; VkBuffer bsM[3]={vbM,offB,colB}; VkDeviceSize osM[3]={64,32,0};
@@ -184,10 +190,61 @@ int main(void) {
     m13_submit_wait(&ctx);
     if (!(pTL[0]==0&&pTL[1]==255&&pTL[2]==0)) m13_fail(&ctx, "divisor=128/1");
 
+    /* Part C: HW-native dual(2,3) firstInstance=0 + interleaved fallback firstInstance=1 -> HW firstInstance=0 */
+    m13_begin_cb(&ctx);
+    vkCmdBeginRenderPass(ctx.cb,&(VkRenderPassBeginInfo){VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,NULL,rp,fb,{{0,0},{64,64}},1,&cv},VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindVertexBuffers(ctx.cb,0,3,bsM,osM); vkCmdBindIndexBuffer(ctx.cb,idxM,0,VK_INDEX_TYPE_UINT32);
+    vkCmdBindPipeline(ctx.cb,VK_PIPELINE_BIND_POINT_GRAPHICS,pDual);
+    /* First: fallback (firstInstance=1, inst 1..2 -> off[1]=TM, col[1]=green) */
+    vkCmdDrawIndexed(ctx.cb,6,2,0,0,1);
+    /* Immediately after without rebinding pipeline: HW native (firstInstance=0, inst 0..5 ->
+     * inst 0,1: off[0]=TL, col[0]=red; inst 2: off[1]=TM, col[0]=red; inst 3: off[1]=TM, col[1]=green;
+     * inst 4,5: off[2]=BR, col[1]=green) */
+    vkCmdDrawIndexed(ctx.cb,6,6,0,0,0);
+    vkCmdEndRenderPass(ctx.cb);
+    vkCmdCopyImageToBuffer(ctx.cb,rt,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,rb,1,&bic);
+    m13_submit_wait(&ctx);
+    if (!(pTL[0]==255&&pTL[1]==0&&pTL[2]==0 && pTM[0]==0&&pTM[1]==255&&pTM[2]==0 && pBR[0]==0&&pBR[1]==255&&pBR[2]==0 && pBL[0]==0&&pBL[1]==0&&pBL[2]==0)) {
+        m13_fail(&ctx, "interleaved fallback->hw dual(2,3)");
+    }
+
+    /* Part D: HW-native NPOT dual(5,7) with firstInstance=0 (inst 0..9:
+     * inst 0..4 -> off[0]=TL, col[0]=red; inst 5..6 -> off[1]=TM, col[0]=red; inst 7..9 -> off[1]=TM, col[1]=green) */
+    m13_begin_cb(&ctx);
+    vkCmdBeginRenderPass(ctx.cb,&(VkRenderPassBeginInfo){VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,NULL,rp,fb,{{0,0},{64,64}},1,&cv},VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindVertexBuffers(ctx.cb,0,3,bsM,osM);
+    vkCmdBindPipeline(ctx.cb,VK_PIPELINE_BIND_POINT_GRAPHICS,pNpot);
+    vkCmdDraw(ctx.cb,6,10,0,0);
+    vkCmdEndRenderPass(ctx.cb);
+    vkCmdCopyImageToBuffer(ctx.cb,rt,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,rb,1,&bic);
+    m13_submit_wait(&ctx);
+    if (!(pTL[0]==255&&pTL[1]==0&&pTL[2]==0 && pTM[0]==0&&pTM[1]==255&&pTM[2]==0 && pBR[0]==0&&pBR[1]==0&&pBR[2]==0)) {
+        m13_fail(&ctx, "hw-native NPOT dual(5,7)");
+    }
+
+    /* Part E: divisor=0 (compute fallback) with firstInstance=0 and firstInstance=1 */
+    m13_begin_cb(&ctx);
+    vkCmdBeginRenderPass(ctx.cb,&(VkRenderPassBeginInfo){VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,NULL,rp,fb,{{0,0},{64,64}},1,&cv},VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindVertexBuffers(ctx.cb,0,3,bsM,osM);
+    vkCmdBindPipeline(ctx.cb,VK_PIPELINE_BIND_POINT_GRAPHICS,pZero);
+    vkCmdDraw(ctx.cb,6,3,0,0); /* all 3 instances -> offs[0]=TL, cols[0]=red */
+    vkCmdDraw(ctx.cb,6,3,0,1); /* all 3 instances -> offs[1]=TM, cols[1]=green */
+    vkCmdEndRenderPass(ctx.cb);
+    vkCmdCopyImageToBuffer(ctx.cb,rt,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,rb,1,&bic);
+    m13_submit_wait(&ctx);
+    if (!(pTL[0]==255&&pTL[1]==0&&pTL[2]==0 && pTM[0]==0&&pTM[1]==255&&pTM[2]==0 && pBR[0]==0&&pBR[1]==0&&pBR[2]==0)) {
+        m13_fail(&ctx, "divisor=0 (firstInst=0 & firstInst=1)");
+    }
+
+    vkDestroyPipeline(ctx.dev, pDual, NULL);
+    vkDestroyPipeline(ctx.dev, p128, NULL);
+    vkDestroyPipeline(ctx.dev, pZero, NULL);
+    vkDestroyPipeline(ctx.dev, pNpot, NULL);
+    vkDestroyPipeline(ctx.dev, pPlain, NULL);
     vkFreeCommandBuffers(ctx.dev, ctx.pool, 1, &ctx.cb);
     ctx.cb = VK_NULL_HANDLE;
     m13_destroy(&ctx);
     if (ctx.fails) return 10;
-    printf("[PASS] emul_vertex_divisor (strip/direct/ind/iind/dual/128/restore/lifecycle)\n");
+    printf("[PASS] emul_vertex_divisor (hw-direct/npot-5-7/interleaved/zero-div/strip/ind/iind/dual/128/restore/lifecycle)\n");
     return 0;
 }
