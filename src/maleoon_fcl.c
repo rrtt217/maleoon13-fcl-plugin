@@ -19,6 +19,7 @@
 #include "fmt_sub.h"
 #include "async_present.h"
 #include "vendor_loader.h"
+#include "spv_struct_split.h"
 
 static void log_msg(const char *s) { write(2, s, strlen(s)); }
 
@@ -63,6 +64,7 @@ static PFN_vkCreateRenderPass2 real_CreateRenderPass2;
 static PFN_vkCreateShaderModule real_CreateShaderModule;
 static PFN_vkDestroyShaderModule real_DestroyShaderModule;
 static PFN_vkCreateComputePipelines real_CreateComputePipelines;
+static PFN_vkGetQueryPoolResults real_GetQueryPoolResults;
 
 typedef VkResult (VKAPI_PTR *PFN_vkQueueSignalReleaseImageANDROID)(
     VkQueue queue, uint32_t waitSemaphoreCount, const VkSemaphore *pWaitSemaphores,
@@ -107,6 +109,7 @@ static void init_dev_funcs(VkDevice dev) {
     real_CreateShaderModule = (PFN_vkCreateShaderModule)dev_proc(dev, "vkCreateShaderModule");
     real_DestroyShaderModule = (PFN_vkDestroyShaderModule)dev_proc(dev, "vkDestroyShaderModule");
     real_CreateComputePipelines = (PFN_vkCreateComputePipelines)dev_proc(dev, "vkCreateComputePipelines");
+    real_GetQueryPoolResults = (PFN_vkGetQueryPoolResults)dev_proc(dev, "vkGetQueryPoolResults");
 }
 
 // --- Statistics (lock-free counters, 3s delta reporting) ---
@@ -126,6 +129,7 @@ void m13_stat_tick(void) {
     uint32_t v[16];
     for (int i = 0; i < 16; i++) v[i] = __sync_lock_test_and_set(&g_m13_stats[i], 0);
     uint32_t syncPres = __sync_lock_test_and_set(&g_m13_stats[17], 0);
+    uint32_t spvSplit = __sync_lock_test_and_set(&g_m13_stats[18], 0);
     pthread_mutex_unlock(&statLock);
     time_t wt = time(NULL);
     struct tm tmv;
@@ -133,8 +137,8 @@ void m13_stat_tick(void) {
     char ts[16]; strftime(ts, sizeof(ts), "%H:%M:%S", &tmv);
     char b[512];
     int n = snprintf(b, sizeof(b),
-        "[m13-stat %s +%lds] push(calls=%u w=%u reemit=%u reset=%u err=%u) bindDS=%u draws(d=%u idx=%u ind=%u iind=%u) divExp(d=%u i=%u miss=%u) pipeErr=%u submit=%u fmtSubst=%u syncPres=%u\n",
-        ts, dt, v[0], v[1], v[2], v[3], v[5], v[4], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], syncPres);
+        "[m13-stat %s +%lds] push(calls=%u w=%u reemit=%u reset=%u err=%u) bindDS=%u draws(d=%u idx=%u ind=%u iind=%u) divExp(d=%u i=%u miss=%u) pipeErr=%u submit=%u fmtSubst=%u spvSplit=%u syncPres=%u\n",
+        ts, dt, v[0], v[1], v[2], v[3], v[5], v[4], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], spvSplit, syncPres);
     write(2, b, n);
 }
 
@@ -1365,16 +1369,81 @@ static void cleanup_mods_for_device(VkDevice dev) {
     pthread_mutex_unlock(&g_modLock);
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL m13_GetQueryPoolResults(
+    VkDevice dev, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount,
+    size_t dataSize, void *pData, VkDeviceSize stride, VkQueryResultFlags flags) {
+    init_dev_funcs(dev);
+    if (!real_GetQueryPoolResults) return VK_ERROR_INITIALIZATION_FAILED;
+    /*
+     * Vendor ICD (vulkan.hvgr_v200.so) checks:
+     *   1) dataSize / queryCount >= stride
+     *   2) stride >= minStride, where minStride = (64_BIT ? 8 : 4) * (WITH_AVAILABILITY ? 2 : 1)
+     * and aborts with "Stride is too small" / "Data Size is too small" (-1), ignoring that:
+     *   - For queryCount == 1, stride is unused by Vulkan spec (stride == 0 or > dataSize is valid).
+     *   - For queryCount > 1, dataSize only needs to cover (queryCount - 1) * stride + lastResultSize.
+     */
+    if (queryCount > 0 && pData) {
+        VkDeviceSize elemSize = (flags & VK_QUERY_RESULT_64_BIT) ? 8u : 4u;
+        VkDeviceSize minStride = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? (elemSize * 2u) : elemSize;
+        if (queryCount == 1) {
+            if (dataSize >= (size_t)minStride && (stride < minStride || stride > (VkDeviceSize)dataSize)) {
+                stride = minStride;
+            }
+        } else if (stride >= minStride && dataSize >= (size_t)minStride) {
+            if ((uint64_t)(queryCount - 1u) <= (uint64_t)(dataSize - (size_t)minStride) / (uint64_t)stride &&
+                (dataSize / queryCount) < stride) {
+                if ((uint64_t)queryCount <= (uint64_t)SIZE_MAX / (uint64_t)stride) {
+                    dataSize = (size_t)((uint64_t)queryCount * (uint64_t)stride);
+                }
+            }
+        }
+    }
+    VkResult r = real_GetQueryPoolResults(dev, queryPool, firstQuery, queryCount, dataSize, pData, stride, flags);
+    if (r != VK_SUCCESS && r != VK_NOT_READY) {
+        static int g_qErrLogged = 0;
+        if (__sync_bool_compare_and_swap(&g_qErrLogged, 0, 1)) {
+            char b[160];
+            int n = snprintf(b, sizeof(b),
+                             "[m13] vkGetQueryPoolResults err=%d first=%u cnt=%u dataSize=%zu stride=%llu flags=0x%x\n",
+                             (int)r, firstQuery, queryCount, dataSize, (unsigned long long)stride, (unsigned)flags);
+            if (n > 0) write(2, b, (size_t)n);
+        }
+    }
+    return r;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateShaderModule(VkDevice dev, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *out) {
     init_dev_funcs(dev);
-    VkResult r = real_CreateShaderModule(dev, ci, a, out);
+    static int g_spvSplitInit = 0;
+    static int g_spvSplitDisable = 0;
+    if (!g_spvSplitInit) {
+        const char *env = getenv("M13_NO_SPV_STRUCT_SPLIT");
+        g_spvSplitDisable = (env && env[0] == '1') ? 1 : 0;
+        g_spvSplitInit = 1;
+    }
+
+    VkShaderModuleCreateInfo local;
+    const VkShaderModuleCreateInfo *useCi = ci;
+    uint32_t *patchedCode = NULL;
+    size_t patchedSize = 0;
+    if (!g_spvSplitDisable && ci && ci->pCode && ci->codeSize >= 20) {
+        if (m13_spv_split_large_structs(ci->pCode, ci->codeSize, &patchedCode, &patchedSize)) {
+            local = *ci;
+            local.pCode = patchedCode;
+            local.codeSize = patchedSize;
+            useCi = &local;
+            __sync_fetch_and_add(&g_m13_stats[18], 1);
+        }
+    }
+
+    VkResult r = real_CreateShaderModule(dev, useCi, a, out);
     // Only cache SPIR-V for compute shaders (reduces unified-memory footprint for large graphics shader packs)
-    if (r == VK_SUCCESS && out && *out && ci && ci->pCode && ci->codeSize > 0 && spv_has_compute_entry(ci->pCode, ci->codeSize)) {
+    if (r == VK_SUCCESS && out && *out && useCi && useCi->pCode && useCi->codeSize > 0 && spv_has_compute_entry(useCi->pCode, useCi->codeSize)) {
         ModRec *m = (ModRec*)calloc(1, sizeof(ModRec));
-        m->dev = dev; m->mod = *out; m->bytes = ci->codeSize;
-        m->code = (uint32_t*)malloc(ci->codeSize);
+        m->dev = dev; m->mod = *out; m->bytes = useCi->codeSize;
+        m->code = (uint32_t*)malloc(useCi->codeSize);
         if (m->code) {
-            memcpy(m->code, ci->pCode, ci->codeSize);
+            memcpy(m->code, useCi->pCode, useCi->codeSize);
             pthread_mutex_lock(&g_modLock);
             m->next = g_mods; g_mods = m;
             pthread_mutex_unlock(&g_modLock);
@@ -1382,6 +1451,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateShaderModule(VkDevice dev, const
             free(m);
         }
     }
+    free(patchedCode);
     return r;
 }
 
@@ -1894,6 +1964,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetDeviceProcAddr(VkDevice d
     if (!strcmp(name, "vkCreateShaderModule")) return (PFN_vkVoidFunction)m13_CreateShaderModule;
     if (!strcmp(name, "vkDestroyShaderModule")) return (PFN_vkVoidFunction)m13_DestroyShaderModule;
     if (!strcmp(name, "vkCreateComputePipelines")) return (PFN_vkVoidFunction)m13_CreateComputePipelines;
+    if (!strcmp(name, "vkGetQueryPoolResults")) return (PFN_vkVoidFunction)m13_GetQueryPoolResults;
     if (!strcmp(name, "vkQueueSignalReleaseImageANDROID")) {
         PFN_vkQueueSignalReleaseImageANDROID realFn = (PFN_vkQueueSignalReleaseImageANDROID)dev_proc(dev, name);
         if (!realFn) return NULL;

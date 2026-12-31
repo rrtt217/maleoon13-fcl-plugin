@@ -22,6 +22,7 @@
 | `src/divisor_emul.{c,h}` | `VK_EXT_vertex_attribute_divisor` compute 预展开、伴随 CB、屏障合并与生命周期回收 |
 | `src/divisor_expand.comp` / `src/divisor_spv.h` | 预展开 compute shader 与预生成 SPIR-V 头（改 `.comp` 后需重跑 `scripts/gen_spv_header.sh` 或 `build_apk.sh --regen-spv`） |
 | `src/fmt_sub.h` | 7 种 SNORM 渲染目标 → FP16 映射声明 |
+| `src/spv_struct_split.{c,h}` | 透明拆分 >256 成员 `Block`/`BufferBlock` `OpTypeStruct`（绕过毕昇丢弃 `member_idx >= 256` `Offset` 缺陷；`M13_NO_SPV_STRUCT_SPLIT=1` 可关闭） |
 | `scripts/build_apk.sh` | 构建纯开源 APK（默认）及 `build/libmaleoon_wrap.so`；`--regen-spv` 重生头，`--bundle-vendor` 旧版离线打包 |
 | `tests/common/m13_test.h` | 测试公共 Vulkan 加载、内存、Buffer/Image/SPV 助手 |
 | `tests/redirect_isolated.c` | 模拟 FCL `hook.c` 的隔离 `driverNs` 加载器 |
@@ -69,6 +70,8 @@
   - `VK_EXT_pipeline_creation_cache_control`：图形管线仅改 `colorWriteMask` 时原厂直接复用已编 shader 返回 `VK_SUCCESS`；测批次 miss 需更换 shader stage。
   - `VK_EXT_vertex_attribute_divisor`：按 Vulkan 规范为 `StepIndex = firstInstance + floor((instanceIndex - firstInstance) / divisor)`（即 `firstInstance + i / divisor`），不是 `floor(instanceIndex / divisor)`。
   - SNORM→FP16：`GetPhysicalDeviceFormatProperties(2)` 当前无条件映射，`CreateImage` 仅在带 `COLOR_ATTACHMENT` 时映射（已知规范一致性缺口）。
+  - 毕昇 `OpTypeStruct` 成员索引 `>= 256` 偏移丢失：对含 >256 成员的 `Block`/`BufferBlock` 结构体，毕昇丢弃 `member_idx >= 256` 的 `OpMemberDecorate Offset` 并退化为紧凑对齐（如 Iris/Complementary `iris_FrameUniforms` 295 成员整体漂移 -136..-172 字节）；包装层在 `vkCreateShaderModule` 中通过 `src/spv_struct_split.c` 透明拆分为 `<= 256` 成员的嵌套子结构体并重写 `OpAccessChain`（`M13_NO_SPV_STRUCT_SPLIT=1` 可关闭）。
+  - `vkGetQueryPoolResults` 过度校验：原厂驱动无条件校验 `stride >= minStride`（4/8/16）且 `dataSize / queryCount >= stride`，违背规范中 `queryCount == 1` 允许 `stride == 0`（或 `> dataSize`）及 `queryCount > 1` 允许 `dataSize == (queryCount - 1) * stride + lastSize` 的规则，失败时刷屏 `Stride is too small` 并返回 `-1`；包装层在 `m13_GetQueryPoolResults` 中透明规范化 `stride`/`dataSize`。
 - **ICD 固定细节**：`vk_icdNegotiateLoaderICDInterfaceVersion` 固定返回 `3`；原厂 `HMI->methods->open("vk0")` 返回结构偏移 `0x88`（第 17 个 qword）为 GIPA。
 
 ## 6. 文档分工

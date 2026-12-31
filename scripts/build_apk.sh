@@ -46,11 +46,12 @@ if [ "$BUNDLE_VENDOR_LIBS" = "1" ] && [ "${SKIP_VENDOR_COLLECT:-0}" != "1" ]; th
     "$ROOT/scripts/collect_vendor_libs.sh" "$BUILD/vendor_libs"
 fi
 
-# 3) 编译 C 包装层（含零闭源 sphal 加载器、语义特征码解锁器、内置零配置异步呈现引擎）
+# 3) 编译 C 包装层（含零闭源 sphal 加载器、语义特征码解锁器、内置零配置异步呈现引擎、毕昇大结构体拆分修复）
 clang -shared -fPIC -O2 -Wall -Wno-unused-function \
     -I"$INC" -I"$ROOT/src" \
     "$ROOT/src/maleoon_fcl.c" "$ROOT/src/vendor_loader.c" \
     "$ROOT/src/divisor_emul.c" "$ROOT/src/async_present.c" \
+    "$ROOT/src/spv_struct_split.c" \
     -o "$BUILD/libmaleoon_wrap.so" -ldl
 echo "[1/5] 编译 libmaleoon_wrap.so 完成"
 

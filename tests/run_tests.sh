@@ -1,7 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # 在与 FCL hook.c 完全一致的隔离 driverNs 中运行按“激活方式 / 扩展”分类的回归测试。
 # 用法:
-#   ./tests/run_tests.sh                   # 运行全部 26 项测试
+#   ./tests/run_tests.sh                   # 运行全部 28 项测试
 #   ./tests/run_tests.sh 03_ext_unlocked   # 仅运行指定分类
 #   ./tests/run_tests.sh copy_commands2    # 按路径子串筛选
 # 默认零闭源模式（build/driver_path 中仅放 libmaleoon_wrap.so）；
@@ -64,6 +64,7 @@ glslangValidator -V --target-env vulkan1.3 "$ROOT/tests/shaders/maint4_local_id.
 glslangValidator -V --target-env vulkan1.3 "$ROOT/tests/shaders/sg_size.comp" -o "$WORK/sg_size.spv"
 glslangValidator -V --target-env vulkan1.3 "$ROOT/tests/shaders/dot_prod.comp" -o "$WORK/dot_prod.spv"
 glslangValidator -V "$ROOT/tests/shaders/texel_buf_align.comp" -o "$WORK/texel_buf_align.spv"
+glslangValidator -V "$ROOT/tests/shaders/spv_struct_split.comp" -o "$WORK/spv_struct_split.spv"
 
 # 为 wg_zero.spv 与 wg_zero_struct.spv 注入 OpConstantNull Workgroup 初始化器
 python3 - "$WORK/wg_zero.spv" "$WORK/wg_zero_struct.spv" <<'PY'

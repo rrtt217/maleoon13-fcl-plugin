@@ -1,0 +1,82 @@
+#version 450
+layout(local_size_x = 1) in;
+
+/*
+ * 298-member std140 UBO (2 leading vec2 + 37 x 8 mixed members, total 4752 bytes):
+ * - Exercises Bisheng >= 256 member Offset drop bug (heavy std140 padding before idx 256)
+ * - Member 256 (i1_31 at byte 4044) is intentionally NOT 16-byte aligned to test
+ *   chunk-boundary backtracking in src/spv_struct_split.c
+ * - Tests both single UBO (binding 0) and UBO descriptor array (binding 1)
+ * - Tests deep OpAccessChain indices (.z, .y, [3].w)
+ */
+
+#define DECL_G(g) \
+    float f0_##g; \
+    vec3  v0_##g; \
+    int   i0_##g; \
+    vec2  p0_##g; \
+    float f1_##g; \
+    vec3  v1_##g; \
+    int   i1_##g; \
+    mat4  m0_##g;
+
+#define DECL_ALL_GROUPS \
+    DECL_G(0)  DECL_G(1)  DECL_G(2)  DECL_G(3)  DECL_G(4)  \
+    DECL_G(5)  DECL_G(6)  DECL_G(7)  DECL_G(8)  DECL_G(9)  \
+    DECL_G(10) DECL_G(11) DECL_G(12) DECL_G(13) DECL_G(14) \
+    DECL_G(15) DECL_G(16) DECL_G(17) DECL_G(18) DECL_G(19) \
+    DECL_G(20) DECL_G(21) DECL_G(22) DECL_G(23) DECL_G(24) \
+    DECL_G(25) DECL_G(26) DECL_G(27) DECL_G(28) DECL_G(29) \
+    DECL_G(30) DECL_G(31) DECL_G(32) DECL_G(33) DECL_G(34) \
+    DECL_G(35) DECL_G(36)
+
+layout(std140, binding = 0) uniform BigUbo {
+    vec2 lead0;
+    vec2 lead1;
+    DECL_ALL_GROUPS
+} u;
+
+layout(std140, binding = 1) uniform BigUboArr {
+    vec2 lead0;
+    vec2 lead1;
+    DECL_ALL_GROUPS
+} ua[2];
+
+layout(std430, binding = 2) buffer OutBuf {
+    uint outVals[];
+};
+
+#define READ_G(g) \
+    outVals[2 + (g) * 8 + 0] = floatBitsToUint(u.f0_##g); \
+    outVals[2 + (g) * 8 + 1] = floatBitsToUint(u.v0_##g.z); \
+    outVals[2 + (g) * 8 + 2] = uint(u.i0_##g); \
+    outVals[2 + (g) * 8 + 3] = floatBitsToUint(u.p0_##g.y); \
+    outVals[2 + (g) * 8 + 4] = floatBitsToUint(u.f1_##g); \
+    outVals[2 + (g) * 8 + 5] = floatBitsToUint(u.v1_##g.y); \
+    outVals[2 + (g) * 8 + 6] = uint(u.i1_##g); \
+    outVals[2 + (g) * 8 + 7] = floatBitsToUint(u.m0_##g[3].w);
+
+void main() {
+    outVals[0] = floatBitsToUint(u.lead0.x);
+    outVals[1] = floatBitsToUint(u.lead1.y);
+
+    READ_G(0)  READ_G(1)  READ_G(2)  READ_G(3)  READ_G(4)
+    READ_G(5)  READ_G(6)  READ_G(7)  READ_G(8)  READ_G(9)
+    READ_G(10) READ_G(11) READ_G(12) READ_G(13) READ_G(14)
+    READ_G(15) READ_G(16) READ_G(17) READ_G(18) READ_G(19)
+    READ_G(20) READ_G(21) READ_G(22) READ_G(23) READ_G(24)
+    READ_G(25) READ_G(26) READ_G(27) READ_G(28) READ_G(29)
+    READ_G(30) READ_G(31) READ_G(32) READ_G(33) READ_G(34)
+    READ_G(35) READ_G(36)
+
+    /* Probe UBO descriptor array elements across the 256-member boundary */
+    outVals[298] = floatBitsToUint(ua[0].lead0.x);
+    outVals[299] = floatBitsToUint(ua[0].v1_31.y);
+    outVals[300] = uint(ua[0].i1_31);
+    outVals[301] = floatBitsToUint(ua[0].m0_36[3].w);
+
+    outVals[302] = floatBitsToUint(ua[1].lead0.x);
+    outVals[303] = floatBitsToUint(ua[1].v1_31.y);
+    outVals[304] = uint(ua[1].i1_31);
+    outVals[305] = floatBitsToUint(ua[1].m0_36[3].w);
+}
