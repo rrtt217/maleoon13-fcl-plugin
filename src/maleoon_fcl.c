@@ -20,6 +20,7 @@
 #include "async_present.h"
 #include "vendor_loader.h"
 #include "spv_struct_split.h"
+#include "hvgr_workarounds.h"
 
 static void log_msg(const char *s) { write(2, s, strlen(s)); }
 
@@ -79,6 +80,7 @@ static PFN_vkVoidFunction dev_proc(VkDevice dev, const char *name) {
 static void init_dev_funcs(VkDevice dev) {
     if (real_gdpa) div_init(real_gdpa);
     if (real_CreateDescriptorSetLayout || !dev) return;
+    if (real_gdpa) wa_init(real_gdpa, dev);
     real_CreateDescriptorSetLayout = (PFN_vkCreateDescriptorSetLayout)dev_proc(dev, "vkCreateDescriptorSetLayout");
     real_DestroyDescriptorSetLayout = (PFN_vkDestroyDescriptorSetLayout)dev_proc(dev, "vkDestroyDescriptorSetLayout");
     real_CreateDescriptorUpdateTemplate = (PFN_vkCreateDescriptorUpdateTemplate)dev_proc(dev, "vkCreateDescriptorUpdateTemplate");
@@ -130,6 +132,9 @@ void m13_stat_tick(void) {
     for (int i = 0; i < 16; i++) v[i] = __sync_lock_test_and_set(&g_m13_stats[i], 0);
     uint32_t syncPres = __sync_lock_test_and_set(&g_m13_stats[17], 0);
     uint32_t spvSplit = __sync_lock_test_and_set(&g_m13_stats[18], 0);
+    uint32_t emptyRpFix = __sync_lock_test_and_set(&g_m13_stats[19], 0);
+    uint32_t gsIndSplit = __sync_lock_test_and_set(&g_m13_stats[20], 0);
+    uint32_t gsIndDir = __sync_lock_test_and_set(&g_m13_stats[21], 0);
     pthread_mutex_unlock(&statLock);
     time_t wt = time(NULL);
     struct tm tmv;
@@ -137,8 +142,8 @@ void m13_stat_tick(void) {
     char ts[16]; strftime(ts, sizeof(ts), "%H:%M:%S", &tmv);
     char b[512];
     int n = snprintf(b, sizeof(b),
-        "[m13-stat %s +%lds] push(calls=%u w=%u reemit=%u reset=%u err=%u) bindDS=%u draws(d=%u idx=%u ind=%u iind=%u) divExp(d=%u i=%u miss=%u) pipeErr=%u submit=%u fmtSubst=%u spvSplit=%u syncPres=%u\n",
-        ts, dt, v[0], v[1], v[2], v[3], v[5], v[4], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], spvSplit, syncPres);
+        "[m13-stat %s +%lds] push(calls=%u w=%u reemit=%u reset=%u err=%u) bindDS=%u draws(d=%u idx=%u ind=%u iind=%u) divExp(d=%u i=%u miss=%u) pipeErr=%u submit=%u fmtSubst=%u spvSplit=%u emptyRp=%u gsDir=%u gsInd=%u syncPres=%u\n",
+        ts, dt, v[0], v[1], v[2], v[3], v[5], v[4], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], spvSplit, emptyRpFix, gsIndDir, gsIndSplit, syncPres);
     write(2, b, n);
 }
 
@@ -453,6 +458,7 @@ static VKAPI_ATTR void VKAPI_CALL m13_CmdPushDescriptorSetKHR(VkCommandBuffer cb
     init_dev_funcs(g_first_dev);
     int bpi = bp_index(bindPoint);
 
+    wa_on_write_descriptors(writeCount, pWrites);
     pthread_mutex_lock(&g_lock);
     CbState *cs = find_cb(cb);
     PipeLayoutRec *pr = find_pl(pl);
@@ -803,12 +809,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_AllocateCommandBuffers(VkDevice dev, c
         }
         pthread_mutex_unlock(&g_lock);
         div_on_allocate_cbs(dev, ai->commandPool, cbs, ai->commandBufferCount);
+        wa_on_allocate_cbs(dev, ai->commandPool, cbs, ai->commandBufferCount);
     }
     return r;
 }
 
 static VKAPI_ATTR void VKAPI_CALL m13_FreeCommandBuffers(VkDevice dev, VkCommandPool pool, uint32_t count, const VkCommandBuffer *cbs) {
     div_on_free_cbs(dev, cbs, count);
+    wa_on_free_cbs(dev, cbs, count);
     pthread_mutex_lock(&g_lock);
     for (uint32_t i = 0; i < count; i++) {
         uint32_t b = m13_bucket((uint64_t)(uintptr_t)cbs[i]);
@@ -830,6 +838,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_BeginCommandBuffer(VkCommandBuffer cb,
         pthread_mutex_unlock(&g_lock);
     }
     div_on_begin_cb(cb);
+    wa_on_begin_cb(cb, bi ? bi->flags : 0);
     return real_BeginCommandBuffer ? real_BeginCommandBuffer(cb, bi) : VK_ERROR_INITIALIZATION_FAILED;
 }
 
@@ -841,6 +850,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_ResetCommandBuffer(VkCommandBuffer cb,
         pthread_mutex_unlock(&g_lock);
     }
     div_on_begin_cb(cb);
+    wa_on_begin_cb(cb, 0);
     return real_ResetCommandBuffer ? real_ResetCommandBuffer(cb, flags) : VK_ERROR_INITIALIZATION_FAILED;
 }
 
@@ -869,11 +879,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_ResetCommandPool(VkDevice dev, VkComma
         pthread_mutex_unlock(&g_lock);
     }
     div_on_reset_command_pool(dev, pool);
+    wa_on_reset_command_pool(dev, pool);
     return real_ResetCommandPool ? real_ResetCommandPool(dev, pool, flags) : VK_ERROR_INITIALIZATION_FAILED;
 }
 
 static VKAPI_ATTR void VKAPI_CALL m13_DestroyCommandPool(VkDevice dev, VkCommandPool pool, const VkAllocationCallbacks *a) {
     div_on_destroy_command_pool(dev, pool);
+    wa_on_destroy_command_pool(dev, pool);
     pthread_mutex_lock(&g_lock);
     for (uint32_t b = 0; b < M13_BUCKETS; b++) {
         CbState **pp = &g_cbs[b];
@@ -894,6 +906,7 @@ static void cleanup_mods_for_device(VkDevice dev);
 
 static VKAPI_ATTR void VKAPI_CALL m13_DestroyDevice(VkDevice dev, const VkAllocationCallbacks *a) {
     div_on_destroy_device(dev);
+    wa_on_destroy_device(dev);
     pthread_mutex_lock(&g_lock);
     DevState **dp = &g_devs; DevState *ds = NULL;
     while (*dp) { if ((*dp)->dev == dev) { ds = *dp; *dp = (*dp)->next; break; } else dp = &(*dp)->next; }
@@ -1047,7 +1060,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateImage(VkDevice dev, const VkImag
     VkFormat sf = m13_subst_vk_format(ci->format);
     bool sub = (sf != ci->format) && (ci->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
     // Never touch non-substituted images (keeps native SNORM textures and caller pNext intact)
-    if (!sub) return real_CreateImage(dev, ci, a, out);
+    if (!sub) {
+        VkResult r0 = real_CreateImage(dev, ci, a, out);
+        if (r0 == VK_SUCCESS && out && *out) wa_on_create_image(dev, ci->samples, *out);
+        return r0;
+    }
 
     VkImageCreateInfo local = *ci;
     local.format = sf;
@@ -1114,13 +1131,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateImage(VkDevice dev, const VkImag
     for (int i = 0; i < prefixCount; i++) free(prefixCopies[i]);
     if (r == VK_SUCCESS && out && *out) {
         add_sub_image(dev, *out);
+        wa_on_create_image(dev, ci->samples, *out);
         __sync_fetch_and_add(&g_m13_stats[15], 1);
     }
     return r;
 }
 
 static VKAPI_ATTR void VKAPI_CALL m13_DestroyImage(VkDevice dev, VkImage image, const VkAllocationCallbacks *a) {
-    if (image) del_sub_image(image);
+    if (image) {
+        del_sub_image(image);
+        wa_on_destroy_image(image);
+    }
     if (real_DestroyImage) real_DestroyImage(dev, image, a);
 }
 
@@ -1128,20 +1149,29 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateImageView(VkDevice dev, const Vk
     init_dev_funcs(dev);
     VkImageViewCreateInfo local = *ci;
     if (is_sub_image(ci->image)) local.format = m13_subst_vk_format(ci->format);
-    return real_CreateImageView(dev, &local, a, out);
+    VkResult r = real_CreateImageView(dev, &local, a, out);
+    if (r == VK_SUCCESS && out && *out) {
+        wa_on_create_image_view(dev, ci->image, local.format, *out);
+    }
+    return r;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateRenderPass(VkDevice dev, const VkRenderPassCreateInfo *ci, const VkAllocationCallbacks *a, VkRenderPass *out) {
     init_dev_funcs(dev);
     bool need = false;
     for (uint32_t i = 0; i < ci->attachmentCount; i++) if (m13_subst_vk_format(ci->pAttachments[i].format) != ci->pAttachments[i].format) { need = true; break; }
-    if (!need) return real_CreateRenderPass(dev, ci, a, out);
+    if (!need) {
+        VkResult r0 = real_CreateRenderPass(dev, ci, a, out);
+        if (r0 == VK_SUCCESS && out && *out) wa_on_create_render_pass(dev, ci, *out);
+        return r0;
+    }
     VkRenderPassCreateInfo local = *ci;
     VkAttachmentDescription *att = (VkAttachmentDescription*)malloc(sizeof(VkAttachmentDescription) * (ci->attachmentCount + 1));
     memcpy(att, ci->pAttachments, sizeof(VkAttachmentDescription) * ci->attachmentCount);
     for (uint32_t i = 0; i < ci->attachmentCount; i++) att[i].format = m13_subst_vk_format(att[i].format);
     local.pAttachments = att;
     VkResult r = real_CreateRenderPass(dev, &local, a, out);
+    if (r == VK_SUCCESS && out && *out) wa_on_create_render_pass(dev, &local, *out);
     free(att);
     return r;
 }
@@ -1152,7 +1182,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateRenderPass2(VkDevice dev, const 
     for (uint32_t i = 0; i < ci->attachmentCount; i++) if (m13_subst_vk_format(ci->pAttachments[i].format) != ci->pAttachments[i].format) { need = true; break; }
     if (!need) {
         PFN_vkCreateRenderPass2 f2 = real_CreateRenderPass2 ? real_CreateRenderPass2 : (PFN_vkCreateRenderPass2)dev_proc(dev, "vkCreateRenderPass2KHR");
-        return f2(dev, ci, a, out);
+        VkResult r0 = f2(dev, ci, a, out);
+        if (r0 == VK_SUCCESS && out && *out) wa_on_create_render_pass2(dev, ci, *out);
+        return r0;
     }
     VkRenderPassCreateInfo2 local = *ci;
     VkAttachmentDescription2 *att = (VkAttachmentDescription2*)malloc(sizeof(VkAttachmentDescription2) * (ci->attachmentCount + 1));
@@ -1161,6 +1193,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateRenderPass2(VkDevice dev, const 
     local.pAttachments = att;
     PFN_vkCreateRenderPass2 f2 = real_CreateRenderPass2 ? real_CreateRenderPass2 : (PFN_vkCreateRenderPass2)dev_proc(dev, "vkCreateRenderPass2KHR");
     VkResult r = f2(dev, &local, a, out);
+    if (r == VK_SUCCESS && out && *out) wa_on_create_render_pass2(dev, &local, *out);
     free(att);
     return r;
 }
@@ -1835,6 +1868,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDevice(VkPhysicalDevice pd, cons
     free(exts);
     if (r == VK_SUCCESS && out && *out) {
         init_dev_funcs(*out);
+        if (real_gdpa) wa_init(real_gdpa, *out);
         if (!g_first_dev) g_first_dev = *out;
         pthread_mutex_lock(&g_lock);
         get_dev_state(*out, true);
@@ -1973,6 +2007,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetDeviceProcAddr(VkDevice d
     }
     PFN_vkVoidFunction dp = div_GetDeviceProcAddr(dev, name);
     if (dp) return dp;
+    PFN_vkVoidFunction wp = wa_GetDeviceProcAddr(dev, name);
+    if (wp) return wp;
 
     PFN_vkGetDeviceProcAddr gd = real_gdpa ? real_gdpa : (real_lib ? (real_gdpa = (GdpaFn)dlsym(real_lib, "vkGetDeviceProcAddr")) : NULL);
     PFN_vkVoidFunction p = gd ? gd(dev, name) : NULL;

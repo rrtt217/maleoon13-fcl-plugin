@@ -65,6 +65,9 @@ glslangValidator -V --target-env vulkan1.3 "$ROOT/tests/shaders/sg_size.comp" -o
 glslangValidator -V --target-env vulkan1.3 "$ROOT/tests/shaders/dot_prod.comp" -o "$WORK/dot_prod.spv"
 glslangValidator -V "$ROOT/tests/shaders/texel_buf_align.comp" -o "$WORK/texel_buf_align.spv"
 glslangValidator -V "$ROOT/tests/shaders/spv_struct_split.comp" -o "$WORK/spv_struct_split.spv"
+glslangValidator -V "$ROOT/tests/shaders/gs_tri.geom" -o "$WORK/gs_tri.spv"
+glslangValidator -V "$ROOT/tests/shaders/vb2_dual.vert" -o "$WORK/vb2_dual_v.spv"
+glslangValidator -V "$ROOT/tests/shaders/vb2_dual.frag" -o "$WORK/vb2_dual_f.spv"
 
 # 为 wg_zero.spv 与 wg_zero_struct.spv 注入 OpConstantNull Workgroup 初始化器
 python3 - "$WORK/wg_zero.spv" "$WORK/wg_zero_struct.spv" <<'PY'

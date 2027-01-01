@@ -1,0 +1,240 @@
+/* Workaround: Bug 4 (BindVertexBuffers2 NULL pStrides/cross-slot wipe/VK_WHOLE_SIZE) & Bug 5 (BeginRendering D/S stencil clear & NULL depth view) */
+#include "../common/m13_test.h"
+
+static void barrier_img(PFN_vkCmdPipelineBarrier fn, VkCommandBuffer cb, VkImage img,
+                        VkImageAspectFlags aspect, VkImageLayout oldL, VkImageLayout newL,
+                        VkAccessFlags srcA, VkAccessFlags dstA,
+                        VkPipelineStageFlags srcS, VkPipelineStageFlags dstS) {
+    VkImageMemoryBarrier b = {
+        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, srcA, dstA, oldL, newL,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img, { aspect, 0, 1, 0, 1 }
+    };
+    fn(cb, srcS, dstS, 0, 0, NULL, 0, NULL, 1, &b);
+}
+
+int main(void) {
+    M13Ctx ctx;
+    if (m13_init_inst(&ctx, "emul_vb2_dynrend_ds", VK_API_VERSION_1_3, 0, NULL) != 0) return 1;
+
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT fEds = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, NULL, VK_TRUE
+    };
+    VkPhysicalDeviceDynamicRenderingFeaturesKHR fDyn = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR, &fEds, VK_TRUE
+    };
+    const char *exts[] = { "VK_KHR_dynamic_rendering", "VK_EXT_extended_dynamic_state" };
+    if (m13_init_dev(&ctx, &fDyn, 2, exts, NULL) != 0) return 2;
+
+    M13_DP(&ctx, PFN_vkCreatePipelineLayout, vkCreatePipelineLayout);
+    M13_DP(&ctx, PFN_vkDestroyPipelineLayout, vkDestroyPipelineLayout);
+    M13_DP(&ctx, PFN_vkCreateGraphicsPipelines, vkCreateGraphicsPipelines);
+    M13_DP(&ctx, PFN_vkDestroyPipeline, vkDestroyPipeline);
+    M13_DP(&ctx, PFN_vkDestroyShaderModule, vkDestroyShaderModule);
+    M13_DP(&ctx, PFN_vkCmdBeginRenderingKHR, vkCmdBeginRenderingKHR);
+    M13_DP(&ctx, PFN_vkCmdEndRenderingKHR, vkCmdEndRenderingKHR);
+    M13_DP(&ctx, PFN_vkCmdBindPipeline, vkCmdBindPipeline);
+    M13_DP(&ctx, PFN_vkCmdBindVertexBuffers2, vkCmdBindVertexBuffers2);
+    M13_DP(&ctx, PFN_vkCmdDraw, vkCmdDraw);
+    M13_DP(&ctx, PFN_vkCmdPipelineBarrier, vkCmdPipelineBarrier);
+    M13_DP(&ctx, PFN_vkCmdCopyImageToBuffer, vkCmdCopyImageToBuffer);
+
+    const uint32_t W = 16, H = 16;
+    VkImage colImg, dsImg; VkDeviceMemory colM, dsM; VkImageView colV, dsV;
+    if (m13_mk_img(&ctx, VK_FORMAT_R8G8B8A8_UNORM, W, H, VK_SAMPLE_COUNT_1_BIT, 1,
+                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                   VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_VIEW_TYPE_2D, &colImg, &colM, &colV) != 0) return 3;
+    if (m13_mk_img(&ctx, VK_FORMAT_D24_UNORM_S8_UINT, W, H, VK_SAMPLE_COUNT_1_BIT, 1,
+                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                   VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_VIEW_TYPE_2D,
+                   &dsImg, &dsM, &dsV) != 0) return 3;
+
+    VkBuffer rb; VkDeviceMemory rbm; uint8_t *px = NULL;
+    if (m13_mk_host_buf(&ctx, W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb, &rbm, (void **)&px) != 0) return 3;
+
+    /* Slot 0: 3 vertices with stride=16 (vec2 pos + 8 bytes padding)
+     * Slot 1: 3 vertices with stride=32 (vec4 green + 16 bytes padding) */
+    VkBuffer vb0, vb1; VkDeviceMemory vbm0, vbm1; float *vp0 = NULL, *vp1 = NULL;
+    if (m13_mk_host_buf(&ctx, 256, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb0, &vbm0, (void **)&vp0) != 0) return 3;
+    if (m13_mk_host_buf(&ctx, 256, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb1, &vbm1, (void **)&vp1) != 0) return 3;
+    memset(vp0, 0, 256); memset(vp1, 0, 256);
+    float pos3[3][4] = { {-1.0f,-1.0f,0,0}, {3.0f,-1.0f,0,0}, {-1.0f,3.0f,0,0} };
+    memcpy(vp0, pos3, sizeof(pos3));
+    for (int i = 0; i < 3; i++) {
+        vp1[i * 8 + 0] = 0.0f; vp1[i * 8 + 1] = 1.0f; vp1[i * 8 + 2] = 0.0f; vp1[i * 8 + 3] = 1.0f;
+    }
+
+    VkPipelineLayout pl;
+    vkCreatePipelineLayout(ctx.dev, &(VkPipelineLayoutCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}, NULL, &pl);
+    VkShaderModule smV = m13_load_sm(&ctx, "vb2_dual_v.spv");
+    VkShaderModule smF = m13_load_sm(&ctx, "vb2_dual_f.spv");
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, smV, "main" },
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, smF, "main" },
+    };
+    VkVertexInputBindingDescription bdsDyn[2] = {
+        { 0, 8, VK_VERTEX_INPUT_RATE_VERTEX },
+        { 1, 16, VK_VERTEX_INPUT_RATE_VERTEX },
+    };
+    VkVertexInputBindingDescription bdsStat[2] = {
+        { 0, 16, VK_VERTEX_INPUT_RATE_VERTEX },
+        { 1, 32, VK_VERTEX_INPUT_RATE_VERTEX },
+    };
+    VkVertexInputAttributeDescription ads[2] = {
+        { 0, 0, VK_FORMAT_R32G32_SFLOAT, 0 },
+        { 1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0 },
+    };
+    VkPipelineVertexInputStateCreateInfo viDyn = {
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, NULL, 0, 2, bdsDyn, 2, ads
+    };
+    VkPipelineVertexInputStateCreateInfo viStat = {
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, NULL, 0, 2, bdsStat, 2, ads
+    };
+    VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+    VkViewport vp = { 0, 0, (float)W, (float)H, 0, 1 };
+    VkRect2D sc = { {0,0}, {W,H} };
+    VkPipelineViewportStateCreateInfo vps = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, &vp, 1, &sc };
+    VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, NULL, 0, VK_SAMPLE_COUNT_1_BIT };
+    VkPipelineColorBlendAttachmentState cba = { 0 }; cba.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cbs = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, NULL, 0, 0, 0, 1, &cba };
+    VkDynamicState dynStride = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
+    VkPipelineDynamicStateCreateInfo dsi = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 1, &dynStride };
+    VkFormat cf = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipelineRenderingCreateInfo prci = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, NULL, 0, 1, &cf };
+
+    VkGraphicsPipelineCreateInfo gciDyn = {
+        VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &prci, 0, 2, stages, &viDyn, &ia, NULL, &vps, &rs, &ms, NULL, &cbs, &dsi, pl, 0, 0, 0, -1
+    };
+    VkGraphicsPipelineCreateInfo gciStat = {
+        VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &prci, 0, 2, stages, &viStat, &ia, NULL, &vps, &rs, &ms, NULL, &cbs, NULL, pl, 0, 0, 0, -1
+    };
+    VkPipeline pipeDyn = VK_NULL_HANDLE, pipeStat = VK_NULL_HANDLE;
+    vkCreateGraphicsPipelines(ctx.dev, VK_NULL_HANDLE, 1, &gciDyn, NULL, &pipeDyn);
+    vkCreateGraphicsPipelines(ctx.dev, VK_NULL_HANDLE, 1, &gciStat, NULL, &pipeStat);
+
+    VkBufferImageCopy bicCol = { 0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}, {0,0,0}, {W,H,1} };
+    VkRenderingAttachmentInfo colAtt = {
+        VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, NULL, colV,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, 0, 0,
+        VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, {{{0,0,0,1}}}
+    };
+    VkRenderingInfo riCol = { VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, {{0,0},{W,H}}, 1, 0, 1, &colAtt };
+
+    /* ---- Bug 4a: pSizes=NULL, pStrides=NULL & pSizes!=NULL, pStrides=NULL (no SIGSEGV + static strides preserved) ---- */
+    for (int mode = 0; mode < 2; mode++) {
+        m13_begin_cb(&ctx);
+        barrier_img(vkCmdPipelineBarrier, ctx.cb, colImg, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        vkCmdBeginRenderingKHR(ctx.cb, &riCol);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeStat);
+        VkBuffer bs[2] = { vb0, vb1 };
+        VkDeviceSize offs[2] = { 0, 0 };
+        VkDeviceSize szs[2] = { VK_WHOLE_SIZE, VK_WHOLE_SIZE };
+        vkCmdBindVertexBuffers2(ctx.cb, 0, 2, bs, offs, mode == 0 ? NULL : szs, NULL);
+        vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+        vkCmdEndRenderingKHR(ctx.cb);
+        barrier_img(vkCmdPipelineBarrier, ctx.cb, colImg, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vkCmdCopyImageToBuffer(ctx.cb, colImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &bicCol);
+        VkResult r = m13_submit_wait(&ctx);
+        uint8_t *p = &px[(8 * W + 8) * 4];
+        printf("[vb2 case4a mode=%d] r=%d px=(%u,%u,%u,%u) expect (0,255,0,255)\n", mode, r, p[0], p[1], p[2], p[3]);
+        if (r != VK_SUCCESS || p[0] != 0 || p[1] != 255 || p[2] != 0 || p[3] != 255) {
+            m13_fail(&ctx, "case4a BindVertexBuffers2 pStrides=NULL");
+        }
+    }
+
+    /* ---- Bug 4b + 4c: Split BindVertexBuffers2(slot 0) then (slot 1) with VK_WHOLE_SIZE ---- */
+    m13_begin_cb(&ctx);
+    barrier_img(vkCmdPipelineBarrier, ctx.cb, colImg, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    vkCmdBeginRenderingKHR(ctx.cb, &riCol);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeDyn);
+    VkDeviceSize off0 = 0, whole = VK_WHOLE_SIZE, s0 = 16, s1 = 32;
+    vkCmdBindVertexBuffers2(ctx.cb, 0, 1, &vb0, &off0, &whole, &s0);
+    vkCmdBindVertexBuffers2(ctx.cb, 1, 1, &vb1, &off0, &whole, &s1);
+    vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+    vkCmdEndRenderingKHR(ctx.cb);
+    barrier_img(vkCmdPipelineBarrier, ctx.cb, colImg, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    vkCmdCopyImageToBuffer(ctx.cb, colImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &bicCol);
+    VkResult r = m13_submit_wait(&ctx);
+    uint8_t *p = &px[(8 * W + 8) * 4];
+    printf("[vb2 case4b+4c split+WHOLE_SIZE] r=%d px=(%u,%u,%u,%u) expect (0,255,0,255)\n", r, p[0], p[1], p[2], p[3]);
+    if (r != VK_SUCCESS || p[0] != 0 || p[1] != 255 || p[2] != 0 || p[3] != 255) {
+        m13_fail(&ctx, "case4b+4c split BindVertexBuffers2 / VK_WHOLE_SIZE");
+    }
+
+    /* ---- Bug 5a: BeginRendering with both pDepth (stencil=0x11) and pStencil (stencil=0x5a) ---- */
+    VkBufferImageCopy bicSten = { 0, 0, 0, {VK_IMAGE_ASPECT_STENCIL_BIT,0,0,1}, {0,0,0}, {W,H,1} };
+    VkClearValue cvD = { .depthStencil = { 1.0f, 0x11u } };
+    VkClearValue cvS = { .depthStencil = { 0.0f, 0x5au } };
+    VkRenderingAttachmentInfo dAtt = {
+        VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, NULL, dsV,
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, 0, 0,
+        VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, cvD
+    };
+    VkRenderingAttachmentInfo sAtt = {
+        VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, NULL, dsV,
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, 0, 0,
+        VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, cvS
+    };
+    m13_begin_cb(&ctx);
+    barrier_img(vkCmdPipelineBarrier, ctx.cb, dsImg, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+    vkCmdBeginRenderingKHR(ctx.cb, &(VkRenderingInfo){
+        VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, {{0,0},{W,H}}, 1, 0, 0, NULL, &dAtt, &sAtt
+    });
+    vkCmdEndRenderingKHR(ctx.cb);
+    barrier_img(vkCmdPipelineBarrier, ctx.cb, dsImg, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    vkCmdCopyImageToBuffer(ctx.cb, dsImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &bicSten);
+    r = m13_submit_wait(&ctx);
+    printf("[dynrend_ds case5a both D+S CLEAR] r=%d stencil=0x%02x expect 0x5a\n", r, px[0]);
+    if (r != VK_SUCCESS || px[0] != 0x5au) m13_fail(&ctx, "case5a BeginRendering stencil clearValue");
+
+    /* ---- Bug 5b: BeginRendering with pDepth->imageView == VK_NULL_HANDLE + valid pStencil (0x3c) ---- */
+    VkRenderingAttachmentInfo dNull = dAtt;
+    dNull.imageView = VK_NULL_HANDLE;
+    sAtt.clearValue.depthStencil.stencil = 0x3cu;
+    m13_begin_cb(&ctx);
+    barrier_img(vkCmdPipelineBarrier, ctx.cb, dsImg, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+    vkCmdBeginRenderingKHR(ctx.cb, &(VkRenderingInfo){
+        VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, {{0,0},{W,H}}, 1, 0, 0, NULL, &dNull, &sAtt
+    });
+    vkCmdEndRenderingKHR(ctx.cb);
+    barrier_img(vkCmdPipelineBarrier, ctx.cb, dsImg, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    vkCmdCopyImageToBuffer(ctx.cb, dsImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &bicSten);
+    r = m13_submit_wait(&ctx);
+    printf("[dynrend_ds case5b pDepth.imageView=NULL + S CLEAR] r=%d stencil=0x%02x expect 0x3c\n", r, px[0]);
+    if (r != VK_SUCCESS || px[0] != 0x3cu) m13_fail(&ctx, "case5b BeginRendering NULL depth view dropped stencil");
+
+    vkDestroyPipeline(ctx.dev, pipeDyn, NULL);
+    vkDestroyPipeline(ctx.dev, pipeStat, NULL);
+    vkDestroyPipelineLayout(ctx.dev, pl, NULL);
+    vkDestroyShaderModule(ctx.dev, smV, NULL);
+    vkDestroyShaderModule(ctx.dev, smF, NULL);
+    m13_destroy(&ctx);
+    if (ctx.fails) return 10;
+    printf("[PASS] emul_vb2_and_dynrend_ds\n");
+    return 0;
+}

@@ -27,6 +27,7 @@ Maleoon 910 的原厂闭源驱动 `vulkan.hvgr_v200.so` 内部包含大量 Vulka
 | SNORM 渲染目标 → FP16 透明格式替代 | `src/maleoon_fcl.c`、`src/fmt_sub.h` | 7 种不支持 `COLOR_ATTACHMENT` 的 SNORM 格式（含 `R8G8B8_SNORM`）映射到同通道数 FP16；仅替换带 `COLOR_ATTACHMENT` usage 的 Image（普通 SNORM 贴图保持原生字节布局）；同步替换查询/视图/RenderPass/管线格式 |
 | SPIR-V 超大结构体透明拆分（毕昇偏移缺陷修复） | `src/spv_struct_split.c`、`src/spv_struct_split.h`、`src/maleoon_fcl.c` | 毕昇编译器对超过 256 成员的 `OpTypeStruct` 会丢弃 `member_idx >= 256` 的 `Offset` 装饰并退化为紧凑对齐（导致 Complementary 等光影的 295 成员 `iris_FrameUniforms` 漂移 -136..-172 字节，出现黑天/地形消失/绿云）。`vkCreateShaderModule` 中零分配快路径检测并透明拆分为 16 字节对齐、每块 ≤256 成员的两级嵌套子结构体与重映射 `OpAccessChain`（`M13_NO_SPV_STRUCT_SPLIT=1` 可关闭） |
 | `vkGetQueryPoolResults` 步长校验规范化 | `src/maleoon_fcl.c` | 修复原厂驱动在 `queryCount == 1` 且 `stride == 0`（或 `> dataSize`）及多查询紧缩尾部 `dataSize` 时过度报错刷屏 `Stride is too small` 并返回 `-1` 的规范违背问题，使 Minecraft 原生 Vulkan 帧时间戳等查询正常返回 |
+| 原厂驱动确定性逻辑缺陷透明修复（Bliss / 春 v2 GPU Reset 与 OOM 等） | `src/hvgr_workarounds.c`、`src/hvgr_workarounds.h` | 透明修复 6 组经汇编与真机证实的原厂驱动缺陷：① ≥9 个 `LOAD_OP_LOAD` 表面 + 0 draw（RenderPass / NextSubpass / DynamicRendering）引发的孤立 ReadBack Binning GPU Reset（Bliss 根因，自动补发零副作用视锥外 VS-only 绘制，`M13_NO_EMPTY_RP_FIX=1` 可关闭）；② 几何着色器（GS）间接绘制二次方步长越界 GPU Reset 及每 draw `3..9 × 128 MB` VA / 物理内存耗尽 OOM（春 v2 根因：主机写入的间接缓冲透明转为直接 `vkCmdDraw[Indexed]` 降至 KB 级分配并跳过空槽，`M13_NO_GS_INDIRECT_DIRECT=1` 可关闭；GPU 写入或 `SIMULTANEOUS_USE` CB 自动回退单次拆分，`M13_NO_GS_INDIRECT_FIX=1` 可关闭）；③ `vkCmdBindVertexBuffers2[EXT]` 空 `pStrides` 崩溃、跨槽清零动态 stride 与未识别 `VK_WHOLE_SIZE`；④ `vkCmdBeginRendering` 深度/模板清除值与空深度视图丢弃模板；⑤ `vkCmdWaitEvents2` 多图像屏障丢弃与阶段遗漏；⑥ `vkCmdPipelineBarrier(2)` `STAGE_NONE` 早退与图像屏障/64 位访问掩码丢失 |
 | 统计、批处理编译与失败 compute 现场抓取 | `src/maleoon_fcl.c` | `[m13-stat]` 每 3 秒增量统计；`vkCreateComputePipelines` 优先整批并行编译，仅失败时回退转储 `/sdcard/FCL/m13_dump_<序号>.{spv,txt,spec}`；仅缓存 Compute SPIR-V 降低统一内存占用 |
 
 ## 3. 目录结构
@@ -84,11 +85,11 @@ maleoon13-fcl-plugin/
 ```
 `tests/redirect_isolated.c` 通过 linker 内部接口创建与 FCL `hook.c` 相同参数的隔离命名空间（`type=3`、`ld_lib_path=NULL`、`default_lib_path=DRIVER_PATH`、`permitted_paths=NULL`）加载插件，并在**不设置 `LD_LIBRARY_PATH`、不预加载外部 mutex shim** 的条件下做真 GPU 测试。
 
-默认以**零闭源模式**运行（`build/driver_path` 中仅放 1 个 `libmaleoon_wrap.so`，不含任何厂商或系统 `.so`），按**激活方式分 5 类、共 28 项**（支持 `./tests/run_tests.sh <分类或关键字>` 筛选，详见 [tests/README.md](tests/README.md)）：
+默认以**零闭源模式**运行（`build/driver_path` 中仅放 1 个 `libmaleoon_wrap.so`，不含任何厂商或系统 `.so`），按**激活方式分 5 类、共 32 项**（支持 `./tests/run_tests.sh <分类或关键字>` 筛选，详见 [tests/README.md](tests/README.md)）：
 - `01_loader/`（3 项）：零闭源 `sphal+fd` 加载与 HWUI 共存、`vkQueueSignalReleaseImageANDROID` 同步兜底、`ANativeWindow` 异步防闪回（SDL3 / `pojav_environ` / `cancelBuffer` / 禁用开关）。
 - `02_core_unlocked/`（3 项）：`apiVersion 1.3.0` / `Vulkan13Properties` / `protectedMemory=0` / 13/15 `Vulkan13Features`（`demote`/`terminate` 明确关闭）、`vertexPipelineStoresAndAtomics` 真 GPU 写与 2× TBDR 原子记录、`variableMultisampleRate` 0 附件 1x/4x `gl_SampleMaskIn` 64/64 精确。
 - `03_ext_unlocked/`（15 项，一扩展一文件）：`dynamic_rendering`、`copy_commands2`、`maintenance4`、`synchronization2`（原生+KHR 别名）、`extended_dynamic_state`（含 EDS2）、`private_data`、`pipeline_creation_cache_control`、`subgroup_size_control`、`shader_integer_dot_product`、`zero_initialize_workgroup_memory`、`image_robustness`、`format_feature_flags2`、`pipeline_creation_feedback`、`texel_buffer_alignment`、`tooling_info`。
-- `04_ext_emulated/`（5 项）：`VK_KHR_push_descriptor` 模拟、`VK_EXT_vertex_attribute_divisor` 硬件优先/compute 混合路径、SNORM → FP16 透明替代（全 7 格式 + `RenderPass(2)` + `FormatProperties(2)`）、SPIR-V >256 成员 `Block` 结构体透明拆分（单 UBO + UBO 数组）、`vkGetQueryPoolResults` `stride`/`dataSize` 规范化修复。
+- `04_ext_emulated/`（9 项）：`VK_KHR_push_descriptor` 模拟、`VK_EXT_vertex_attribute_divisor` 硬件优先/compute 混合路径、SNORM → FP16 透明替代（全 7 格式 + `RenderPass(2)` + `FormatProperties(2)`）、SPIR-V >256 成员 `Block` 结构体透明拆分（单 UBO + UBO 数组）、`vkGetQueryPoolResults` `stride`/`dataSize` 规范化修复、≥9 LOAD 表面空 Pass GPU Reset 修复、GS 间接绘制二次方步长修复、`BindVertexBuffers2` & `BeginRendering` D/S 修复、`PipelineBarrier(2)` / `WaitEvents2` 修复。
 - `05_vendor_private/`（2 项）：`HUAWEI super_cache` 跨 Device 缓存与禁用开关、compute 批处理快速路径与失败转储。
 
 若要对**最终打包签名后的 APK 抽出的库**做闭环测试：
@@ -104,6 +105,6 @@ DRIVER_SO_DIR="$PWD/build/apk_extracted" ./tests/run_tests.sh
 - 「跳过 Vulkan 检测」建议开启（FCL 自带检测脚本对自定义驱动 hook 可能误报 `linker hook inactive`，不影响游戏实际加载）。
 - **MC 26.4+**：默认 `preferredGraphicsBackend: "default"` 即自动进入原生 Vulkan，且不启用 `push_descriptor` 与 `dynamic_rendering`（包装层模拟零触发）。
 - **MC 26.2–26.3**：把 `preferredGraphicsBackend` 设为 `"vulkan"`；Iris 需要的 `vertexPipelineStoresAndAtomics` 已由插件解锁。
-- 实测可在 26.4.1 原生 Vulkan 正常出画面的光影：**Complementary Shaders、BSL v10.1.10、photon v1.4、MakeUp-UltraFast 9.6b、Nostalgia v5.1、Sundial-Lite v1.3.0**。
+- 实测可在 26.4.1 原生 Vulkan 正常出画面的光影：**Complementary Shaders、BSL v10.1.10、photon v1.4、MakeUp-UltraFast 9.6b、Nostalgia v5.1、Sundial-Lite v1.3.0、Bliss、春 v2（功能正常，当前约 1 FPS）**。
 - **硬件与原厂编译器边界**：不支持伪造硬件缺失的能力，包括光追（无 RT 硬件调度）、FP64（无硬件 fp64）、`logicOp`、`dualSrcBlend`、`shaderInt64`、`VK_EXT_shader_atomic_float`、`VK_EXT_shader_demote_to_helper_invocation` 与 `VK_KHR_shader_terminate_invocation`（后两者触发毕昇 LLVM 后端崩溃）；`maxComputeSharedMemorySize = 32768`（32KB）。此外 `vertexPipelineStoresAndAtomics` 幂等 SSBO 写正常，但真机 `atomicAdd` 会执行 2 次（已知 TBDR 非 Conformant 行为）；`VK_KHR_shader_integer_dot_product` 运算精确，但原厂 `*Accelerated` 属性报 `0`。部分重型光影若依赖上述桌面端特性或超出毕昇编译器/硬件上限，可能出现编译失败或画面异常。
 - **统一内存压力**：GPU 显存与 JVM 堆共用系统内存，堆分配过大（>3.5GB）叠加超大光影编译峰值可能触发系统 LMK 杀进程。

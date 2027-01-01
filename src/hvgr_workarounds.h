@@ -1,0 +1,62 @@
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+
+/*
+ * Transparent workarounds for confirmed logic bugs in Huawei's Maleoon 910
+ * vendor ICD (vulkan.hvgr_v200.so):
+ *   Bug 1: >= 9 LOAD_OP_LOAD surfaces + 0 draws in RenderPass / NextSubpass /
+ *          DynamicRendering emits an orphaned ReadBack BuildBinning job -> GPU reset.
+ *   Bug 2: vkCmdDraw[Indexed]Indirect with GS (no TS) accumulates offset quadratically
+ *          (base + stride * i * (i - 1) / 2) -> skipped draws / OOB GPU reset;
+ *          and every vendor GS indirect draw allocates 3..9 x 128 MB growable GPU VA
+ *          (plus 2 x 128 MB eager zone-0x1f RAM when GS output count is non-constant),
+ *          exhausting the 512 GB 39-bit GPU VA / RAM -> VK_ERROR_OUT_OF_DEVICE_MEMORY.
+ *          Host-written indirect buffers are converted to direct vkCmdDraw[Indexed]
+ *          calls (KB-sized allocations, skipping 0-count slots), with per-draw
+ *          split fallback for GPU-written indirect buffers / simultaneous CBs.
+ *   Bug 4: vkCmdBindVertexBuffers2[EXT] dereferences NULL pStrides (SIGSEGV), wipes
+ *          all 16 dynamic stride slots on partial updates, and ignores VK_WHOLE_SIZE.
+ *   Bug 5: vkCmdBeginRendering ignores pStencilAttachment->clearValue.stencil /
+ *          resolveMode when pDepthAttachment != NULL, and drops stencil when
+ *          pDepthAttachment->imageView == VK_NULL_HANDLE.
+ *   Bug 6: vkCmdWaitEvents2 drops image barriers 0..N-2, omits srcStageMask for
+ *          memory/buffer barriers, and skips wait when dstStageMask == 0.
+ *   Bug 7: vkCmdPipelineBarrier2 drops image barrier access/QFOT/subresource fields
+ *          and ignores 64-bit AccessFlags2 bits; vkCmdPipelineBarrier early-returns
+ *          on VK_PIPELINE_STAGE_NONE (0).
+ */
+
+void wa_init(PFN_vkGetDeviceProcAddr realGdpa, VkDevice dev);
+PFN_vkVoidFunction wa_GetDeviceProcAddr(VkDevice dev, const char *name);
+
+/* Resource & lifecycle hooks called by maleoon_fcl.c and divisor_emul.c */
+void wa_on_create_render_pass(VkDevice dev, const VkRenderPassCreateInfo *ci, VkRenderPass rp);
+void wa_on_create_render_pass2(VkDevice dev, const VkRenderPassCreateInfo2 *ci, VkRenderPass rp);
+void wa_on_create_image(VkDevice dev, VkSampleCountFlagBits samples, VkImage img);
+void wa_on_destroy_image(VkImage img);
+void wa_on_create_image_view(VkDevice dev, VkImage img, VkFormat realFormat, VkImageView view);
+void wa_on_create_buffer(VkDevice dev, VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer buf);
+void wa_on_write_descriptors(uint32_t writeCount, const VkWriteDescriptorSet *pWrites);
+void wa_on_create_graphics_pipelines(VkDevice dev, uint32_t count,
+                                     const VkGraphicsPipelineCreateInfo *cis,
+                                     const VkPipeline *pipes);
+void wa_on_destroy_pipeline(VkPipeline pipe);
+
+void wa_on_allocate_cbs(VkDevice dev, VkCommandPool pool, const VkCommandBuffer *cbs, uint32_t count);
+void wa_on_free_cbs(VkDevice dev, const VkCommandBuffer *cbs, uint32_t count);
+void wa_on_begin_cb(VkCommandBuffer cb, VkCommandBufferUsageFlags flags);
+void wa_on_reset_command_pool(VkDevice dev, VkCommandPool pool);
+void wa_on_destroy_command_pool(VkDevice dev, VkCommandPool pool);
+void wa_on_destroy_device(VkDevice dev);
+
+/* Command recording hooks called by divisor_emul.c */
+void wa_on_bind_pipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline pipe);
+void wa_on_bind_vertex_buffers(VkCommandBuffer cb, uint32_t first, uint32_t count,
+                               const VkBuffer *bufs, const VkDeviceSize *offs);
+void wa_on_draw(VkCommandBuffer cb, bool nonEmpty);
+void wa_emit_draw_indirect(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset,
+                           uint32_t drawCount, uint32_t stride, bool indexed);
+
+extern uint32_t g_m13_stats[24];

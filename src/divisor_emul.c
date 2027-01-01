@@ -10,6 +10,7 @@
 #include "divisor_spv.h"
 #include "divisor_emul.h"
 #include "fmt_sub.h"
+#include "hvgr_workarounds.h"
 
 #define MAX_DIV_BIND 16
 #define MAX_DIV_RULES 16
@@ -588,6 +589,9 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
 
     VkResult r = r_cgp(dev, cache, n, (anyDiv || anyPipeFmt) ? localCis : cis, a, out);
     if (r < 0) __sync_fetch_and_add(&g_m13_stats[13], 1);
+    if (r >= VK_SUCCESS && out) {
+        wa_on_create_graphics_pipelines(dev, n, cis, out);
+    }
     if (anyDiv || anyPipeFmt) {
         if (r == VK_SUCCESS && out) {
             for (uint32_t i = 0; i < n; i++) {
@@ -670,6 +674,7 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
 }
 
 void div_DestroyPipeline(VkDevice dev, VkPipeline p, const VkAllocationCallbacks *a) {
+    wa_on_destroy_pipeline(p);
     VkPipeline fbPipe = VK_NULL_HANDLE;
     if (__atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) > 0) {
         uint32_t b = div_bucket((uint64_t)(uintptr_t)p);
@@ -693,6 +698,7 @@ void div_DestroyPipeline(VkDevice dev, VkPipeline p, const VkAllocationCallbacks
 }
 
 void div_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
+    wa_on_bind_pipeline(cb, bp, p);
     if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS && __atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) > 0) {
         DivCb *dc = find_dcb(cb);
         if (dc) dc->curPipe = p;
@@ -705,7 +711,7 @@ void div_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline 
     if (r_cbp) r_cbp(cb, bp, p);
 }
 
-void div_CmdBindVertexBuffers(VkCommandBuffer cb, uint32_t first, uint32_t count, const VkBuffer *bufs, const VkDeviceSize *offs) {
+void div_on_bind_vertex_buffers(VkCommandBuffer cb, uint32_t first, uint32_t count, const VkBuffer *bufs, const VkDeviceSize *offs) {
     if (__atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) > 0) {
         DivCb *dc = find_dcb(cb);
         if (dc) {
@@ -714,6 +720,11 @@ void div_CmdBindVertexBuffers(VkCommandBuffer cb, uint32_t first, uint32_t count
             }
         }
     }
+}
+
+void div_CmdBindVertexBuffers(VkCommandBuffer cb, uint32_t first, uint32_t count, const VkBuffer *bufs, const VkDeviceSize *offs) {
+    div_on_bind_vertex_buffers(cb, first, count, bufs, offs);
+    wa_on_bind_vertex_buffers(cb, first, count, bufs, offs);
     if (!r_cbvb) {
         VkDevice dev = get_any_ddev();
         if (dev) load_dev_procs(dev);
@@ -729,9 +740,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL div_CreateBuffer(VkDevice dev, const VkBuf
         VkBufferCreateInfo local = *ci;
         local.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         VkResult r = r_cb(dev, &local, a, out);
-        if (r == VK_SUCCESS) return r;
+        if (r == VK_SUCCESS) {
+            if (out && *out) wa_on_create_buffer(dev, ci->size, ci->usage, *out);
+            return r;
+        }
     }
-    return r_cb(dev, ci, a, out);
+    VkResult r = r_cb(dev, ci, a, out);
+    if (r == VK_SUCCESS && ci && out && *out) wa_on_create_buffer(dev, ci->size, ci->usage, *out);
+    return r;
 }
 
 static VkDevice find_cb_device(VkCommandBuffer cb) {
@@ -816,6 +832,7 @@ static bool begin_exp_cb(VkDevice dev, DivCb *dc, DevDiv *dd) {
 }
 
 static void record_direct_draw(VkCommandBuffer cb, uint32_t instanceCount, uint32_t firstInstance, bool indexed, uint32_t indexCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t vertexCount, uint32_t firstVertex) {
+    wa_on_draw(cb, (indexed ? indexCount : vertexCount) > 0 && instanceCount > 0);
     if (__atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) == 0 && r_cd && r_cdi) {
         __sync_fetch_and_add(&g_m13_stats[indexed ? 7 : 6], 1);
         if (indexed) r_cdi(cb, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
@@ -886,10 +903,9 @@ static void record_direct_draw(VkCommandBuffer cb, uint32_t instanceCount, uint3
 }
 
 static void record_indirect_draw(VkCommandBuffer cb, VkBuffer indBuf, VkDeviceSize indOffset, uint32_t drawCount, uint32_t stride, bool indexed) {
-    if (__atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) == 0 && r_cd_ind && r_cdi_ind) {
+    if (__atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) == 0) {
         __sync_fetch_and_add(&g_m13_stats[indexed ? 9 : 8], 1);
-        if (indexed) r_cdi_ind(cb, indBuf, indOffset, drawCount, stride);
-        else r_cd_ind(cb, indBuf, indOffset, drawCount, stride);
+        wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);
         return;
     }
     DivCb *dc = find_dcb(cb);
@@ -897,8 +913,7 @@ static void record_indirect_draw(VkCommandBuffer cb, VkBuffer indBuf, VkDeviceSi
     if (dev) load_dev_procs(dev);
     __sync_fetch_and_add(&g_m13_stats[indexed ? 9 : 8], 1);
     if (!dc) {
-        if (indexed && r_cdi_ind) r_cdi_ind(cb, indBuf, indOffset, drawCount, stride);
-        else if (!indexed && r_cd_ind) r_cd_ind(cb, indBuf, indOffset, drawCount, stride);
+        wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);
         return;
     }
     DivRule rules[MAX_DIV_RULES];
@@ -906,15 +921,13 @@ static void record_indirect_draw(VkCommandBuffer cb, VkBuffer indBuf, VkDeviceSi
     bool hwDiv = false;
     int ruleCount = dc->curPipe ? copy_pipe_div_info(dc->curPipe, rules, &fallbackPipe, &hwDiv) : 0;
     if (ruleCount == 0 || (hwDiv && !fallbackPipe) || drawCount == 0 || (stride % 4 != 0)) {
-        if (indexed && r_cdi_ind) r_cdi_ind(cb, indBuf, indOffset, drawCount, stride);
-        else if (!indexed && r_cd_ind) r_cd_ind(cb, indBuf, indOffset, drawCount, stride);
+        wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);
         return;
     }
     DevDiv *dd = get_ddev(dev, true);
     uint32_t qf = lookup_pool_qf(dev, dc->pool);
     if (!dd || !ensure_div_pipeline(dev, dd, qf) || !dd->pipe || !begin_exp_cb(dev, dc, dd)) {
-        if (indexed && r_cdi_ind) r_cdi_ind(cb, indBuf, indOffset, drawCount, stride);
-        else if (!indexed && r_cd_ind) r_cd_ind(cb, indBuf, indOffset, drawCount, stride);
+        wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);
         return;
     }
 
@@ -945,8 +958,7 @@ static void record_indirect_draw(VkCommandBuffer cb, VkBuffer indBuf, VkDeviceSi
         __sync_fetch_and_add(&g_m13_stats[11], 1);
     }
 
-    if (indexed) { if (r_cdi_ind) r_cdi_ind(cb, indBuf, indOffset, drawCount, stride); }
-    else { if (r_cd_ind) r_cd_ind(cb, indBuf, indOffset, drawCount, stride); }
+    wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);
 
     for (uint32_t j = 0; j < origCount; j++) {
         r_cbvb(cb, origBindings[j], 1, &origBufs[j], &origOffs[j]);
