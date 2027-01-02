@@ -62,7 +62,7 @@ int main(void) {
     ctx.vkGetPhysicalDeviceFeatures2(ctx.pd, &f2);
 
     if (f11.protectedMemory != VK_FALSE || fpm.protectedMemory != VK_FALSE) m13_fail(&ctx, "protectedMemory must be VK_FALSE");
-    if (!f2.features.variableMultisampleRate || !f2.features.vertexPipelineStoresAndAtomics) m13_fail(&ctx, "core unlocked features");
+    if (f2.features.variableMultisampleRate != VK_FALSE || !f2.features.vertexPipelineStoresAndAtomics) m13_fail(&ctx, "core unlocked features");
     if (!f13.robustImageAccess || !f13.inlineUniformBlock ||
         !f13.descriptorBindingInlineUniformBlockUpdateAfterBind ||
         !f13.pipelineCreationCacheControl || !f13.privateData ||
@@ -89,11 +89,42 @@ int main(void) {
         m13_fail(&ctx, "demote/terminate must not be enumerated");
     }
 
-    /* Verify vkCreateDevice safely accepts & rewrites protectedMemory=VK_TRUE */
-    f11.protectedMemory = VK_TRUE;
-    fpm.protectedMemory = VK_TRUE;
-    f11.pNext = &fpm;
-    fpm.pNext = NULL;
+    /* Verify vkCreateDevice returns VK_ERROR_FEATURE_NOT_PRESENT for unsupported features */
+    {
+        float prio0 = 1.0f;
+        VkDeviceQueueCreateInfo qci0 = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &prio0 };
+        VkDevice badDev = VK_NULL_HANDLE;
+
+        VkPhysicalDeviceFeatures badCore = { 0 };
+        badCore.dualSrcBlend = VK_TRUE;
+        if (ctx.vkCreateDevice(ctx.pd, &(VkDeviceCreateInfo){
+                VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci0, 0, NULL, 0, NULL, &badCore
+            }, NULL, &badDev) != VK_ERROR_FEATURE_NOT_PRESENT) {
+            m13_fail(&ctx, "core dualSrcBlend=TRUE must return VK_ERROR_FEATURE_NOT_PRESENT");
+            if (badDev) { ((PFN_vkDestroyDevice)ctx.gdpa(badDev, "vkDestroyDevice"))(badDev, NULL); badDev = VK_NULL_HANDLE; }
+        }
+
+        VkPhysicalDeviceVulkan11Features bad11 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
+        bad11.protectedMemory = VK_TRUE;
+        if (ctx.vkCreateDevice(ctx.pd, &(VkDeviceCreateInfo){
+                VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &bad11, 0, 1, &qci0, 0, NULL, 0, NULL, NULL
+            }, NULL, &badDev) != VK_ERROR_FEATURE_NOT_PRESENT) {
+            m13_fail(&ctx, "Vulkan11 protectedMemory=TRUE must return VK_ERROR_FEATURE_NOT_PRESENT");
+            if (badDev) { ((PFN_vkDestroyDevice)ctx.gdpa(badDev, "vkDestroyDevice"))(badDev, NULL); badDev = VK_NULL_HANDLE; }
+        }
+
+        VkPhysicalDeviceVulkan13Features bad13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+        bad13.shaderDemoteToHelperInvocation = VK_TRUE;
+        if (ctx.vkCreateDevice(ctx.pd, &(VkDeviceCreateInfo){
+                VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &bad13, 0, 1, &qci0, 0, NULL, 0, NULL, NULL
+            }, NULL, &badDev) != VK_ERROR_FEATURE_NOT_PRESENT) {
+            m13_fail(&ctx, "Vulkan13 demote=TRUE must return VK_ERROR_FEATURE_NOT_PRESENT");
+            if (badDev) { ((PFN_vkDestroyDevice)ctx.gdpa(badDev, "vkDestroyDevice"))(badDev, NULL); badDev = VK_NULL_HANDLE; }
+        }
+    }
+
+    /* Supported Vulkan11Features (protectedMemory=VK_FALSE) creates cleanly */
+    f11.pNext = NULL;
     if (m13_init_dev(&ctx, &f11, 0, NULL, NULL) != 0) return 2;
 
     /* Per-device vkGetDeviceProcAddr extension gating: non-enabled KHR/EXT commands must return NULL,

@@ -37,5 +37,5 @@ clang -shared -fPIC -O2 -Wall -Wno-unused-function \
     "$ROOT/src/maleoon_fcl.c" "$ROOT/src/vendor_loader.c" \
     "$ROOT/src/divisor_emul.c" "$ROOT/src/async_present.c" \
     "$ROOT/src/spv_ac_merge.c" "$ROOT/src/spv_struct_split.c" \
-    "$ROOT/src/hvgr_workarounds.c" \
+    "$ROOT/src/spv_sudot_fix.c" "$ROOT/src/hvgr_workarounds.c" \
     -o "$BUILD/libmaleoon_wrap.so" -ldl

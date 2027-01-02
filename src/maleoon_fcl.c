@@ -21,6 +21,7 @@
 #include "vendor_loader.h"
 #include "spv_ac_merge.h"
 #include "spv_struct_split.h"
+#include "spv_sudot_fix.h"
 #include "hvgr_workarounds.h"
 
 static void log_msg(const char *s) { write(2, s, strlen(s)); }
@@ -1619,14 +1620,15 @@ static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceFeatures(VkPhysicalDevice
     PFN_vkGetPhysicalDeviceFeatures fn = (PFN_vkGetPhysicalDeviceFeatures)real_gipa((VkInstance)g_real_inst, "vkGetPhysicalDeviceFeatures");
     fn(pd, pF);
     pF->vertexPipelineStoresAndAtomics = VK_TRUE;
-    pF->variableMultisampleRate = VK_TRUE;
+    /* Do NOT forge variableMultisampleRate: Maleoon TBDR hangs (RecoverCqError / DeviceLost)
+     * when mixing sample counts within a 0-attachment subpass (both decreasing 4x->1x and
+     * multi-tile increasing 2x->4x). Leave vendor's honest VK_FALSE intact. */
 }
 
 static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2 *pF) {
     PFN_vkGetPhysicalDeviceFeatures2 fn = (PFN_vkGetPhysicalDeviceFeatures2)real_gipa((VkInstance)g_real_inst, "vkGetPhysicalDeviceFeatures2");
     fn(pd, pF);
     pF->features.vertexPipelineStoresAndAtomics = VK_TRUE;
-    pF->features.variableMultisampleRate = VK_TRUE;
     for (VkBaseOutStructure *b = (VkBaseOutStructure*)pF->pNext; b; b = b->pNext) {
         if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
             VkPhysicalDeviceVulkan13Features *f = (VkPhysicalDeviceVulkan13Features*)b;
@@ -1819,11 +1821,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateShaderModule(VkDevice dev, const
     static int g_spvEnvInit = 0;
     static int g_spvAcMergeDisable = 0;
     static int g_spvSplitDisable = 0;
+    static int g_spvSudotDisable = 0;
     if (!__atomic_load_n(&g_spvEnvInit, __ATOMIC_ACQUIRE)) {
         const char *envAc = getenv("M13_NO_SPV_AC_MERGE");
         g_spvAcMergeDisable = (envAc && envAc[0] == '1') ? 1 : 0;
         const char *envSp = getenv("M13_NO_SPV_STRUCT_SPLIT");
         g_spvSplitDisable = (envSp && envSp[0] == '1') ? 1 : 0;
+        const char *envSd = getenv("M13_NO_SPV_SUDOT_FIX");
+        g_spvSudotDisable = (envSd && envSd[0] == '1') ? 1 : 0;
         __atomic_store_n(&g_spvEnvInit, 1, __ATOMIC_RELEASE);
     }
 
@@ -1872,6 +1877,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateShaderModule(VkDevice dev, const
                 curCode = splitCode;
                 curSize = splitSize;
                 __sync_fetch_and_add(&g_m13_stats[18], 1);
+            }
+        }
+
+        /* Pass 3: lower v{2,3,4}i16 -> i32 OpSUDot / OpSUDotAccSat (fixes Bisheng 16->32 sign-ext bug) */
+        if (!g_spvSudotDisable) {
+            uint32_t *sudotCode = NULL;
+            size_t sudotSize = 0;
+            if (m13_spv_lower_sudot_i16(curCode, curSize, &sudotCode, &sudotSize)) {
+                free(patchedCode);
+                patchedCode = sudotCode;
+                patchedSize = sudotSize;
+                curCode = sudotCode;
+                curSize = sudotSize;
             }
         }
 
@@ -2072,48 +2090,134 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateComputePipelines(VkDevice dev, V
 }
 
 struct ChainSlot { VkStructureType sType; void *pNext; uint64_t body[64]; };
-static size_t known_struct_size(VkStructureType st) {
+
+/* Exact VkBool32 field count & offset table for Vulkan feature structs.
+ * Uses offsetof(T, firstField)..offsetof(T, lastField) so trailing struct
+ * padding on odd-field-count structs (64-bit LP64 ABI) is never read. */
+#define M13_FEAT_ENTRY(st, T, firstField, lastField) \
+    case st: \
+        if (outSize) *outSize = sizeof(T); \
+        if (outOff)  *outOff  = offsetof(T, firstField); \
+        return (uint32_t)((offsetof(T, lastField) - offsetof(T, firstField)) / sizeof(VkBool32) + 1u);
+
+static uint32_t m13_feature_struct_info(VkStructureType st, size_t *outSize, size_t *outOff) {
     switch (st) {
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: return sizeof(VkPhysicalDeviceVulkan11Features);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: return sizeof(VkPhysicalDeviceVulkan12Features);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: return sizeof(VkPhysicalDeviceVulkan13Features);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: return sizeof(VkPhysicalDeviceFeatures2);
-        case VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO: return sizeof(VkDeviceGroupDeviceCreateInfo);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR: return sizeof(VkPhysicalDeviceDynamicRenderingFeaturesKHR);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR: return sizeof(VkPhysicalDeviceMaintenance4FeaturesKHR);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR: return sizeof(VkPhysicalDeviceSynchronization2FeaturesKHR);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR: return sizeof(VkPhysicalDeviceShaderFloat16Int8FeaturesKHR);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES_KHR: return sizeof(VkPhysicalDevice16BitStorageFeaturesKHR);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR: return sizeof(VkPhysicalDevice8BitStorageFeaturesKHR);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES: return sizeof(VkPhysicalDeviceDescriptorIndexingFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: return sizeof(VkPhysicalDeviceTimelineSemaphoreFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES: return sizeof(VkPhysicalDeviceBufferDeviceAddressFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: return sizeof(VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES: return sizeof(VkPhysicalDeviceSamplerYcbcrConversionFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: return sizeof(VkPhysicalDeviceMultiviewFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES: return sizeof(VkPhysicalDeviceUniformBufferStandardLayoutFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES: return sizeof(VkPhysicalDeviceScalarBlockLayoutFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES: return sizeof(VkPhysicalDeviceImagelessFramebufferFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES: return sizeof(VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES: return sizeof(VkPhysicalDeviceHostQueryResetFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES: return sizeof(VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES: return sizeof(VkPhysicalDeviceProtectedMemoryFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES: return sizeof(VkPhysicalDeviceShaderAtomicInt64Features);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES: return sizeof(VkPhysicalDeviceInlineUniformBlockFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES: return sizeof(VkPhysicalDevicePrivateDataFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES: return sizeof(VkPhysicalDevicePipelineCreationCacheControlFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES: return sizeof(VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES: return sizeof(VkPhysicalDeviceShaderTerminateInvocationFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES: return sizeof(VkPhysicalDeviceShaderIntegerDotProductFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: return sizeof(VkPhysicalDeviceSubgroupSizeControlFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES: return sizeof(VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES: return sizeof(VkPhysicalDeviceImageRobustnessFeatures);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT: return sizeof(VkPhysicalDeviceRobustness2FeaturesEXT);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT: return sizeof(VkPhysicalDeviceExtendedDynamicStateFeaturesEXT);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT: return sizeof(VkPhysicalDeviceExtendedDynamicState2FeaturesEXT);
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT: return sizeof(VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT);
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, VkPhysicalDeviceVulkan11Features, storageBuffer16BitAccess, shaderDrawParameters)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, VkPhysicalDeviceVulkan12Features, samplerMirrorClampToEdge, subgroupBroadcastDynamicId)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, VkPhysicalDeviceVulkan13Features, robustImageAccess, maintenance4)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR, VkPhysicalDeviceDynamicRenderingFeatures, dynamicRendering, dynamicRendering)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR, VkPhysicalDeviceMaintenance4Features, maintenance4, maintenance4)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR, VkPhysicalDeviceSynchronization2Features, synchronization2, synchronization2)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR, VkPhysicalDeviceShaderFloat16Int8Features, shaderFloat16, shaderInt8)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES_KHR, VkPhysicalDevice16BitStorageFeatures, storageBuffer16BitAccess, storageInputOutput16)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR, VkPhysicalDevice8BitStorageFeatures, storageBuffer8BitAccess, storagePushConstant8)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES, VkPhysicalDeviceDescriptorIndexingFeatures, shaderInputAttachmentArrayDynamicIndexing, runtimeDescriptorArray)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, VkPhysicalDeviceTimelineSemaphoreFeatures, timelineSemaphore, timelineSemaphore)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, VkPhysicalDeviceBufferDeviceAddressFeatures, bufferDeviceAddress, bufferDeviceAddressMultiDevice)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT, VkPhysicalDeviceBufferDeviceAddressFeaturesEXT, bufferDeviceAddress, bufferDeviceAddressMultiDevice)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT, VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT, vertexAttributeInstanceRateDivisor, vertexAttributeInstanceRateZeroDivisor)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES, VkPhysicalDeviceSamplerYcbcrConversionFeatures, samplerYcbcrConversion, samplerYcbcrConversion)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES, VkPhysicalDeviceMultiviewFeatures, multiview, multiviewTessellationShader)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES, VkPhysicalDeviceUniformBufferStandardLayoutFeatures, uniformBufferStandardLayout, uniformBufferStandardLayout)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES, VkPhysicalDeviceScalarBlockLayoutFeatures, scalarBlockLayout, scalarBlockLayout)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES, VkPhysicalDeviceImagelessFramebufferFeatures, imagelessFramebuffer, imagelessFramebuffer)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES, VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures, separateDepthStencilLayouts, separateDepthStencilLayouts)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, VkPhysicalDeviceHostQueryResetFeatures, hostQueryReset, hostQueryReset)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES, VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures, shaderSubgroupExtendedTypes, shaderSubgroupExtendedTypes)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES, VkPhysicalDeviceProtectedMemoryFeatures, protectedMemory, protectedMemory)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES, VkPhysicalDeviceShaderAtomicInt64Features, shaderBufferInt64Atomics, shaderSharedInt64Atomics)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES, VkPhysicalDeviceInlineUniformBlockFeatures, inlineUniformBlock, descriptorBindingInlineUniformBlockUpdateAfterBind)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES, VkPhysicalDevicePrivateDataFeatures, privateData, privateData)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES, VkPhysicalDevicePipelineCreationCacheControlFeatures, pipelineCreationCacheControl, pipelineCreationCacheControl)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES, VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures, shaderDemoteToHelperInvocation, shaderDemoteToHelperInvocation)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES, VkPhysicalDeviceShaderTerminateInvocationFeatures, shaderTerminateInvocation, shaderTerminateInvocation)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES, VkPhysicalDeviceShaderIntegerDotProductFeatures, shaderIntegerDotProduct, shaderIntegerDotProduct)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES, VkPhysicalDeviceSubgroupSizeControlFeatures, subgroupSizeControl, computeFullSubgroups)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES, VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures, shaderZeroInitializeWorkgroupMemory, shaderZeroInitializeWorkgroupMemory)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES, VkPhysicalDeviceImageRobustnessFeatures, robustImageAccess, robustImageAccess)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT, VkPhysicalDeviceRobustness2FeaturesEXT, robustBufferAccess2, nullDescriptor)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, VkPhysicalDeviceExtendedDynamicStateFeaturesEXT, extendedDynamicState, extendedDynamicState)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT, VkPhysicalDeviceExtendedDynamicState2FeaturesEXT, extendedDynamicState2, extendedDynamicState2PatchControlPoints)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT, VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT, texelBufferAlignment, texelBufferAlignment)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT, VkPhysicalDeviceConditionalRenderingFeaturesEXT, conditionalRendering, inheritedConditionalRendering)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR, VkPhysicalDeviceFragmentShadingRateFeaturesKHR, pipelineFragmentShadingRate, attachmentFragmentShadingRate)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES, VkPhysicalDeviceVariablePointersFeatures, variablePointersStorageBuffer, variablePointers)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES, VkPhysicalDeviceVulkanMemoryModelFeatures, vulkanMemoryModel, vulkanMemoryModelAvailabilityVisibilityChains)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES, VkPhysicalDeviceShaderDrawParametersFeatures, shaderDrawParameters, shaderDrawParameters)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT, VkPhysicalDeviceTransformFeedbackFeaturesEXT, transformFeedback, geometryStreams)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT, VkPhysicalDeviceDepthClipEnableFeaturesEXT, depthClipEnable, depthClipEnable)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT, VkPhysicalDeviceLineRasterizationFeaturesEXT, rectangularLines, stippledSmoothLines)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT, VkPhysicalDeviceCustomBorderColorFeaturesEXT, customBorderColors, customBorderColorWithoutFormat)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT, VkPhysicalDeviceIndexTypeUint8FeaturesEXT, indexTypeUint8, indexTypeUint8)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT, VkPhysicalDeviceColorWriteEnableFeaturesEXT, colorWriteEnable, colorWriteEnable)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT, VkPhysicalDevice4444FormatsFeaturesEXT, formatA4R4G4B4, formatA4B4G4R4)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT, VkPhysicalDeviceBorderColorSwizzleFeaturesEXT, borderColorSwizzle, borderColorSwizzleFromImage)
+        M13_FEAT_ENTRY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES, VkPhysicalDeviceTextureCompressionASTCHDRFeatures, textureCompressionASTC_HDR, textureCompressionASTC_HDR)
         default: return 0;
     }
+}
+#undef M13_FEAT_ENTRY
+
+static size_t known_struct_size(VkStructureType st) {
+    if (st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) return sizeof(VkPhysicalDeviceFeatures2);
+    if (st == VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO) return sizeof(VkDeviceGroupDeviceCreateInfo);
+    size_t sz = 0;
+    if (m13_feature_struct_info(st, &sz, NULL) > 0) return sz;
+    return 0;
+}
+
+/* Vendor vkCreateDevice fails to reject unsupported features in core, Vulkan11/12/13,
+ * ConditionalRenderingEXT, and FragmentShadingRateKHR. Validate all requested VkBool32
+ * fields against m13_GetPhysicalDeviceFeatures2 and return VK_ERROR_FEATURE_NOT_PRESENT
+ * on any requested feature reported VK_FALSE. */
+static VkResult m13_validate_requested_features(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci) {
+    if (!ci) return VK_SUCCESS;
+    bool needCore = (ci->pEnabledFeatures != NULL);
+    for (const VkBaseInStructure *cur = (const VkBaseInStructure *)ci->pNext; !needCore && cur; cur = (const VkBaseInStructure *)cur->pNext) {
+        if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) needCore = true;
+    }
+
+    VkPhysicalDeviceFeatures2 coreAvail = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+    if (needCore) {
+        m13_GetPhysicalDeviceFeatures2(pd, &coreAvail);
+        const size_t nCore = sizeof(VkPhysicalDeviceFeatures) / sizeof(VkBool32);
+        const VkBool32 *sup = (const VkBool32 *)&coreAvail.features;
+        if (ci->pEnabledFeatures) {
+            const VkBool32 *req = (const VkBool32 *)ci->pEnabledFeatures;
+            for (size_t i = 0; i < nCore; i++) {
+                if (req[i] && !sup[i]) return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+    }
+
+    for (const VkBaseInStructure *cur = (const VkBaseInStructure *)ci->pNext; cur; cur = (const VkBaseInStructure *)cur->pNext) {
+        if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+            const size_t nCore = sizeof(VkPhysicalDeviceFeatures) / sizeof(VkBool32);
+            const VkBool32 *req = (const VkBool32 *)&((const VkPhysicalDeviceFeatures2 *)cur)->features;
+            const VkBool32 *sup = (const VkBool32 *)&coreAvail.features;
+            for (size_t i = 0; i < nCore; i++) {
+                if (req[i] && !sup[i]) return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            continue;
+        }
+        size_t sz = 0, off = 0;
+        uint32_t nBools = m13_feature_struct_info(cur->sType, &sz, &off);
+        if (nBools == 0 || sz > sizeof(struct ChainSlot)) continue;
+
+        struct ChainSlot qSlot;
+        memset(&qSlot, 0, sz);
+        qSlot.sType = cur->sType;
+        qSlot.pNext = NULL;
+        VkPhysicalDeviceFeatures2 avail = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &qSlot };
+        m13_GetPhysicalDeviceFeatures2(pd, &avail);
+
+        const VkBool32 *req = (const VkBool32 *)((const uint8_t *)cur + off);
+        const VkBool32 *sup = (const VkBool32 *)((const uint8_t *)&qSlot + off);
+        for (uint32_t i = 0; i < nBools; i++) {
+            if (req[i] && !sup[i]) return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    return VK_SUCCESS;
 }
 
 static bool dev_pnext_needs_rewrite(VkStructureType st) {
@@ -2178,6 +2282,10 @@ static void m13_enable_huawei_shader_cache(VkDevice dev) {
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out) {
+    if (!ci) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult vr = m13_validate_requested_features(pd, ci);
+    if (vr != VK_SUCCESS) return vr;
+
     VkDeviceCreateInfo local = *ci;
     const char **exts = (const char**)malloc(sizeof(const char*) * (ci->enabledExtensionCount + 1));
     uint32_t ec = 0;
