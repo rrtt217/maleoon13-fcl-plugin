@@ -67,6 +67,9 @@ static PFN_vkCreateShaderModule real_CreateShaderModule;
 static PFN_vkDestroyShaderModule real_DestroyShaderModule;
 static PFN_vkCreateComputePipelines real_CreateComputePipelines;
 static PFN_vkGetQueryPoolResults real_GetQueryPoolResults;
+static PFN_vkGetDeviceBufferMemoryRequirements real_GetDeviceBufferMemoryRequirements;
+static PFN_vkGetDeviceImageMemoryRequirements real_GetDeviceImageMemoryRequirements;
+static PFN_vkGetDeviceImageSparseMemoryRequirements real_GetDeviceImageSparseMemoryRequirements;
 
 typedef VkResult (VKAPI_PTR *PFN_vkQueueSignalReleaseImageANDROID)(
     VkQueue queue, uint32_t waitSemaphoreCount, const VkSemaphore *pWaitSemaphores,
@@ -113,6 +116,12 @@ static void init_dev_funcs(VkDevice dev) {
     real_DestroyShaderModule = (PFN_vkDestroyShaderModule)dev_proc(dev, "vkDestroyShaderModule");
     real_CreateComputePipelines = (PFN_vkCreateComputePipelines)dev_proc(dev, "vkCreateComputePipelines");
     real_GetQueryPoolResults = (PFN_vkGetQueryPoolResults)dev_proc(dev, "vkGetQueryPoolResults");
+    real_GetDeviceBufferMemoryRequirements = (PFN_vkGetDeviceBufferMemoryRequirements)dev_proc(dev, "vkGetDeviceBufferMemoryRequirements");
+    if (!real_GetDeviceBufferMemoryRequirements) real_GetDeviceBufferMemoryRequirements = (PFN_vkGetDeviceBufferMemoryRequirements)dev_proc(dev, "vkGetDeviceBufferMemoryRequirementsKHR");
+    real_GetDeviceImageMemoryRequirements = (PFN_vkGetDeviceImageMemoryRequirements)dev_proc(dev, "vkGetDeviceImageMemoryRequirements");
+    if (!real_GetDeviceImageMemoryRequirements) real_GetDeviceImageMemoryRequirements = (PFN_vkGetDeviceImageMemoryRequirements)dev_proc(dev, "vkGetDeviceImageMemoryRequirementsKHR");
+    real_GetDeviceImageSparseMemoryRequirements = (PFN_vkGetDeviceImageSparseMemoryRequirements)dev_proc(dev, "vkGetDeviceImageSparseMemoryRequirements");
+    if (!real_GetDeviceImageSparseMemoryRequirements) real_GetDeviceImageSparseMemoryRequirements = (PFN_vkGetDeviceImageSparseMemoryRequirements)dev_proc(dev, "vkGetDeviceImageSparseMemoryRequirementsKHR");
 }
 
 // --- Statistics (lock-free counters, 3s delta reporting) ---
@@ -1278,6 +1287,90 @@ static size_t known_img_pnext_size(VkStructureType st) {
     }
 }
 
+static VKAPI_ATTR void VKAPI_CALL m13_GetDeviceBufferMemoryRequirements(VkDevice dev, const VkDeviceBufferMemoryRequirements *pInfo, VkMemoryRequirements2 *pOut) {
+    init_dev_funcs(dev);
+    if (!real_GetDeviceBufferMemoryRequirements) return;
+    /* Keep requirements consistent with div_CreateBuffer(), which adds STORAGE_BUFFER_BIT
+     * to VERTEX_BUFFER_BIT / INDIRECT_BUFFER_BIT buffers for divisor compute pre-expansion. */
+    if (pInfo && pInfo->pCreateInfo &&
+        (pInfo->pCreateInfo->usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)) &&
+        !(pInfo->pCreateInfo->usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+        VkBufferCreateInfo localBci = *pInfo->pCreateInfo;
+        localBci.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        VkDeviceBufferMemoryRequirements localInfo = *pInfo;
+        localInfo.pCreateInfo = &localBci;
+        real_GetDeviceBufferMemoryRequirements(dev, &localInfo, pOut);
+        return;
+    }
+    real_GetDeviceBufferMemoryRequirements(dev, pInfo, pOut);
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_GetDeviceImageMemoryRequirements(VkDevice dev, const VkDeviceImageMemoryRequirements *pInfo, VkMemoryRequirements2 *pOut) {
+    init_dev_funcs(dev);
+    if (!real_GetDeviceImageMemoryRequirements) return;
+    /* Keep requirements consistent with m13_CreateImage() SNORM->FP16 substitution. */
+    if (pInfo && pInfo->pCreateInfo && (pInfo->pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+        const VkImageCreateInfo *ci = pInfo->pCreateInfo;
+        VkFormat sf = m13_subst_vk_format(ci->format);
+        if (sf != ci->format) {
+            VkImageCreateInfo localIci = *ci;
+            localIci.format = sf;
+            VkImageFormatListCreateInfo fliCopy;
+            VkFormat fmtsStack[32];
+            VkFormat *fmtsDyn = NULL;
+            const VkImageFormatListCreateInfo *targetFli = NULL;
+            for (const VkBaseInStructure *b = (const VkBaseInStructure*)ci->pNext; b; b = (const VkBaseInStructure*)b->pNext) {
+                if (b->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+                    targetFli = (const VkImageFormatListCreateInfo*)b;
+                    break;
+                }
+            }
+            if (targetFli) {
+                fliCopy = *targetFli;
+                if (targetFli->pViewFormats && targetFli->viewFormatCount > 0) {
+                    VkFormat *dstFmts = fmtsStack;
+                    if (targetFli->viewFormatCount > 32) {
+                        fmtsDyn = (VkFormat*)malloc(sizeof(VkFormat) * targetFli->viewFormatCount);
+                        dstFmts = fmtsDyn;
+                    }
+                    if (dstFmts) {
+                        for (uint32_t f = 0; f < targetFli->viewFormatCount; f++) {
+                            dstFmts[f] = m13_subst_vk_format(targetFli->pViewFormats[f]);
+                        }
+                        fliCopy.pViewFormats = dstFmts;
+                    }
+                }
+                fliCopy.pNext = (ci->pNext == (const void*)targetFli) ? targetFli->pNext : ci->pNext;
+                localIci.pNext = &fliCopy;
+            }
+            VkDeviceImageMemoryRequirements localInfo = *pInfo;
+            localInfo.pCreateInfo = &localIci;
+            real_GetDeviceImageMemoryRequirements(dev, &localInfo, pOut);
+            free(fmtsDyn);
+            return;
+        }
+    }
+    real_GetDeviceImageMemoryRequirements(dev, pInfo, pOut);
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_GetDeviceImageSparseMemoryRequirements(VkDevice dev, const VkDeviceImageMemoryRequirements *pInfo, uint32_t *pCount, VkSparseImageMemoryRequirements2 *pOut) {
+    init_dev_funcs(dev);
+    if (!real_GetDeviceImageSparseMemoryRequirements) return;
+    if (pInfo && pInfo->pCreateInfo && (pInfo->pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+        const VkImageCreateInfo *ci = pInfo->pCreateInfo;
+        VkFormat sf = m13_subst_vk_format(ci->format);
+        if (sf != ci->format) {
+            VkImageCreateInfo localIci = *ci;
+            localIci.format = sf;
+            VkDeviceImageMemoryRequirements localInfo = *pInfo;
+            localInfo.pCreateInfo = &localIci;
+            real_GetDeviceImageSparseMemoryRequirements(dev, &localInfo, pCount, pOut);
+            return;
+        }
+    }
+    real_GetDeviceImageSparseMemoryRequirements(dev, pInfo, pCount, pOut);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateImage(VkDevice dev, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *out) {
     init_dev_funcs(dev);
     VkFormat sf = m13_subst_vk_format(ci->format);
@@ -1672,6 +1765,55 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_GetQueryPoolResults(
     return r;
 }
 
+/* Per SPIR-V / Vulkan 1.3 spec, BuiltIn WorkgroupSize takes precedence over
+ * OpExecutionModeId LocalSizeId. BiSheng erroneously evaluates LocalSizeId first
+ * (failing with "Alloc_memory_context error: size is invalid!" when LocalSizeId
+ * holds overridden values). Strip overridden LocalSizeId instructions cleanly. */
+static bool m13_spv_strip_overridden_localsize_id(const uint32_t *code, size_t bytes,
+                                                  uint32_t **outCode, size_t *outBytes) {
+    if (!code || bytes < 20 || (bytes & 3) != 0 || code[0] != 0x07230203u) return false;
+    uint32_t nW = (uint32_t)(bytes / 4);
+    bool hasLocalSizeId = false;
+    bool hasWgSizeBuiltIn = false;
+    uint32_t stripWords = 0;
+    for (uint32_t i = 5; i < nW; ) {
+        uint32_t h = code[i];
+        uint32_t wc = h >> 16, op = h & 0xffffu;
+        if (wc == 0 || i + wc > nW) return false;
+        if (op == 54u) break; /* OpFunction */
+        if (op == 331u && wc >= 3u && code[i + 2] == 38u) { /* OpExecutionModeId LocalSizeId */
+            hasLocalSizeId = true;
+            stripWords += wc;
+        } else if (op == 71u && wc >= 4u && code[i + 2] == 11u && code[i + 3] == 25u) {
+            /* OpDecorate %id BuiltIn WorkgroupSize */
+            hasWgSizeBuiltIn = true;
+        }
+        i += wc;
+    }
+    if (!hasLocalSizeId || !hasWgSizeBuiltIn || stripWords == 0 || stripWords >= nW) return false;
+
+    uint32_t newW = nW - stripWords;
+    uint32_t *dst = (uint32_t *)malloc((size_t)newW * 4u);
+    if (!dst) return false;
+    memcpy(dst, code, 20u);
+    uint32_t o = 5;
+    for (uint32_t i = 5; i < nW; ) {
+        uint32_t h = code[i];
+        uint32_t wc = h >> 16, op = h & 0xffffu;
+        if (wc == 0 || i + wc > nW) { free(dst); return false; }
+        if (op == 331u && wc >= 3u && code[i + 2] == 38u) {
+            i += wc;
+            continue;
+        }
+        memcpy(dst + o, code + i, (size_t)wc * 4u);
+        o += wc;
+        i += wc;
+    }
+    *outCode = dst;
+    *outBytes = (size_t)o * 4u;
+    return true;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateShaderModule(VkDevice dev, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *out) {
     init_dev_funcs(dev);
     static int g_spvEnvInit = 0;
@@ -1693,11 +1835,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateShaderModule(VkDevice dev, const
         const uint32_t *curCode = ci->pCode;
         size_t curSize = ci->codeSize;
 
+        /* Pass 0: strip LocalSizeId overridden by BuiltIn WorkgroupSize (fixes BiSheng precedence bug) */
+        {
+            uint32_t *lsCode = NULL;
+            size_t lsSize = 0;
+            if (m13_spv_strip_overridden_localsize_id(curCode, curSize, &lsCode, &lsSize)) {
+                patchedCode = lsCode;
+                patchedSize = lsSize;
+                curCode = lsCode;
+                curSize = lsSize;
+            }
+        }
+
         /* Pass 1: flatten chained OpAccessChain / OpInBoundsAccessChain (fixes Bisheng OpAtomic* crash) */
         if (!g_spvAcMergeDisable) {
             uint32_t *mergedCode = NULL;
             size_t mergedSize = 0;
             if (m13_spv_combine_access_chains(curCode, curSize, &mergedCode, &mergedSize)) {
+                free(patchedCode);
                 patchedCode = mergedCode;
                 patchedSize = mergedSize;
                 curCode = mergedCode;
@@ -2265,6 +2420,9 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetDeviceProcAddr(VkDevice d
     if (!strcmp(name, "vkCreateImage")) return (PFN_vkVoidFunction)m13_CreateImage;
     if (!strcmp(name, "vkDestroyImage")) return (PFN_vkVoidFunction)m13_DestroyImage;
     if (!strcmp(name, "vkCreateImageView")) return (PFN_vkVoidFunction)m13_CreateImageView;
+    if (!strcmp(name, "vkGetDeviceBufferMemoryRequirements") || !strcmp(name, "vkGetDeviceBufferMemoryRequirementsKHR")) return (PFN_vkVoidFunction)m13_GetDeviceBufferMemoryRequirements;
+    if (!strcmp(name, "vkGetDeviceImageMemoryRequirements") || !strcmp(name, "vkGetDeviceImageMemoryRequirementsKHR")) return (PFN_vkVoidFunction)m13_GetDeviceImageMemoryRequirements;
+    if (!strcmp(name, "vkGetDeviceImageSparseMemoryRequirements") || !strcmp(name, "vkGetDeviceImageSparseMemoryRequirementsKHR")) return (PFN_vkVoidFunction)m13_GetDeviceImageSparseMemoryRequirements;
     if (!strcmp(name, "vkCreateRenderPass")) return (PFN_vkVoidFunction)m13_CreateRenderPass;
     if (!strcmp(name, "vkCreateRenderPass2") || !strcmp(name, "vkCreateRenderPass2KHR")) return (PFN_vkVoidFunction)m13_CreateRenderPass2;
     if (!strcmp(name, "vkCreateShaderModule")) return (PFN_vkVoidFunction)m13_CreateShaderModule;
