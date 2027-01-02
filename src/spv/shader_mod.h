@@ -1,10 +1,14 @@
 #ifndef SHADER_MOD_H
 #define SHADER_MOD_H
 
+#include <stdbool.h>
 #include <vulkan/vulkan.h>
 
 void smod_init_dev_funcs(VkDevice dev);
 void smod_on_destroy_device(VkDevice dev);
+
+bool smod_maybe_rewrite_stage_bda(VkDevice dev, VkPipelineLayout layout,
+                                  VkPipelineShaderStageCreateInfo *ioStage);
 
 VKAPI_ATTR VkResult VKAPI_CALL m13_CreateShaderModule(
     VkDevice dev, const VkShaderModuleCreateInfo *ci,

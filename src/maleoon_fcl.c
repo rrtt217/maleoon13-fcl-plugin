@@ -122,6 +122,7 @@ void m13_stat_tick(void) {
     uint32_t gsIndDir   = __sync_lock_test_and_set(&g_m13_stats[M13_STAT_GS_IND_DIR], 0);
     uint32_t spvAcMerge = __sync_lock_test_and_set(&g_m13_stats[M13_STAT_SPV_AC], 0);
     uint32_t dslFix     = __sync_lock_test_and_set(&g_m13_stats[M13_STAT_DSL_FIX], 0);
+    uint32_t bdaFix     = __sync_lock_test_and_set(&g_m13_stats[M13_STAT_BDA_FIX], 0);
     pthread_mutex_unlock(&statLock);
     time_t wt = time(NULL);
     struct tm tmv;
@@ -130,10 +131,10 @@ void m13_stat_tick(void) {
     strftime(ts, sizeof(ts), "%H:%M:%S", &tmv);
     char b[512];
     int n = snprintf(b, sizeof(b),
-        "[m13-stat %s +%lds] push(calls=%u w=%u reemit=%u reset=%u err=%u) bindDS=%u draws(d=%u idx=%u ind=%u iind=%u) divExp(d=%u i=%u miss=%u) pipeErr=%u submit=%u fmtSubst=%u spvAc=%u spvSplit=%u dslFix=%u emptyRp=%u gsDir=%u gsInd=%u syncPres=%u\n",
+        "[m13-stat %s +%lds] push(calls=%u w=%u reemit=%u reset=%u err=%u) bindDS=%u draws(d=%u idx=%u ind=%u iind=%u) divExp(d=%u i=%u miss=%u) pipeErr=%u submit=%u fmtSubst=%u spvAc=%u spvSplit=%u dslFix=%u bdaFix=%u emptyRp=%u gsDir=%u gsInd=%u syncPres=%u\n",
         ts, dt, v[0], v[1], v[2], v[3], v[5], v[4], v[6], v[7], v[8], v[9],
         v[10], v[11], v[12], v[13], v[14], v[15],
-        spvAcMerge, spvSplit, dslFix, emptyRpFix, gsIndDir, gsIndSplit, syncPres);
+        spvAcMerge, spvSplit, dslFix, bdaFix, emptyRpFix, gsIndDir, gsIndSplit, syncPres);
     if (n > 0) (void)write(2, b, (size_t)n);
 }
 

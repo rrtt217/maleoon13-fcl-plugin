@@ -12,6 +12,8 @@
 #include "divisor_emul.h"
 #include "fmt_sub.h"
 #include "hvgr_workarounds.h"
+#include "spv/shader_mod.h"
+#include "wa/wa_bda_table.h"
 
 #define MAX_DIV_BIND 16
 #define MAX_DIV_RULES 16
@@ -591,10 +593,50 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
         }
     }
 
-    VkResult r = r_cgp(dev, cache, n, (anyDiv || anyPipeFmt) ? localCis : cis, a, out);
+    /* Apply lazy pipeline-time BDA rewrite to graphics stages containing SSBO array OpAtomic* */
+    const VkGraphicsPipelineCreateInfo *baseCis = (anyDiv || anyPipeFmt) ? localCis : cis;
+    VkGraphicsPipelineCreateInfo *bdaCis = NULL;
+    VkPipelineShaderStageCreateInfo **bdaStageArrs = NULL;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!baseCis[i].pStages || baseCis[i].stageCount == 0) continue;
+        VkPipelineShaderStageCreateInfo *rwStages = NULL;
+        for (uint32_t s = 0; s < baseCis[i].stageCount; s++) {
+            VkPipelineShaderStageCreateInfo st = baseCis[i].pStages[s];
+            if (smod_maybe_rewrite_stage_bda(dev, baseCis[i].layout, &st)) {
+                if (!rwStages) {
+                    rwStages = (VkPipelineShaderStageCreateInfo*)malloc(sizeof(*rwStages) * baseCis[i].stageCount);
+                    if (!rwStages) break;
+                    memcpy(rwStages, baseCis[i].pStages, sizeof(*rwStages) * baseCis[i].stageCount);
+                }
+                rwStages[s] = st;
+            }
+        }
+        if (rwStages) {
+            if (!bdaCis) {
+                bdaCis = (VkGraphicsPipelineCreateInfo*)malloc(sizeof(*bdaCis) * n);
+                bdaStageArrs = (VkPipelineShaderStageCreateInfo**)calloc(n, sizeof(*bdaStageArrs));
+                if (!bdaCis || !bdaStageArrs) {
+                    free(rwStages); free(bdaCis); free(bdaStageArrs);
+                    bdaCis = NULL; bdaStageArrs = NULL;
+                    break;
+                }
+                memcpy(bdaCis, baseCis, sizeof(*bdaCis) * n);
+            }
+            bdaStageArrs[i] = rwStages;
+            bdaCis[i].pStages = rwStages;
+        }
+    }
+    const VkGraphicsPipelineCreateInfo *useCis = bdaCis ? bdaCis : baseCis;
+
+    VkResult r = r_cgp(dev, cache, n, useCis, a, out);
     if (r < 0) m13_inc_stat(M13_STAT_PIPE_ERR);
     if (r >= VK_SUCCESS && out) {
-        wa_on_create_graphics_pipelines(dev, n, cis, out);
+        wa_on_create_graphics_pipelines(dev, n, bdaCis ? bdaCis : cis, out);
+    }
+    if (bdaCis) {
+        for (uint32_t i = 0; i < n; i++) free(bdaStageArrs[i]);
+        free(bdaStageArrs);
+        free(bdaCis);
     }
     if (anyDiv || anyPipeFmt) {
         if (r == VK_SUCCESS && out) {
@@ -767,14 +809,19 @@ void div_CmdBindVertexBuffers(VkCommandBuffer cb, uint32_t first, uint32_t count
 static VKAPI_ATTR VkResult VKAPI_CALL div_CreateBuffer(VkDevice dev, const VkBufferCreateInfo *ci, const VkAllocationCallbacks *a, VkBuffer *out) {
     load_dev_procs(dev);
     if (!r_cb) return VK_ERROR_INITIALIZATION_FAILED;
-    if (ci && (ci->usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)) &&
-        !(ci->usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
-        VkBufferCreateInfo local = *ci;
-        local.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        VkResult r = r_cb(dev, &local, a, out);
-        if (r == VK_SUCCESS) {
-            if (out && *out) wa_on_create_buffer(dev, ci->size, ci->usage, *out);
-            return r;
+    if (ci) {
+        VkBufferUsageFlags wantUsage = wa_bda_augment_buffer_usage(ci->usage);
+        if (wantUsage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)) {
+            wantUsage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        }
+        if (wantUsage != ci->usage) {
+            VkBufferCreateInfo local = *ci;
+            local.usage = wantUsage;
+            VkResult r = r_cb(dev, &local, a, out);
+            if (r == VK_SUCCESS) {
+                if (out && *out) wa_on_create_buffer(dev, ci->size, ci->usage, *out);
+                return r;
+            }
         }
     }
     VkResult r = r_cb(dev, ci, a, out);

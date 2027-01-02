@@ -1,6 +1,6 @@
 # 测试说明
 
-测试按**激活方式**分目录、按**单一扩展/特性**拆分为独立文件（共 34 项），共用 `common/m13_test.h`：
+测试按**激活方式**分目录、按**单一扩展/特性**拆分为独立文件（共 35 项），共用 `common/m13_test.h`：
 
 ```
 tests/
@@ -41,7 +41,8 @@ tests/
 │   ├── test_emul_gs_indirect.c        # GS 间接绘制二次方步长与 128 MB/draw 耗尽修复（2,000 draw 单 CB 压测、CopyBuffer、map-unmap、SIMULTANEOUS_USE 回退）
 │   ├── test_emul_vb2_and_dynrend_ds.c # BindVertexBuffers2 空 pStrides/跨槽保留/VK_WHOLE_SIZE + BeginRendering D/S 模板清除与空深度视图
 │   ├── test_emul_sync2_barriers.c     # Barrier1 STAGE_NONE + Barrier2/WaitEvents2 多图像屏障与 64 位 Stage2/Access2 修复
-│   └── test_emul_dsl_binding_flags.c  # CreateDescriptorSetLayout / GetDescriptorSetLayoutSupport 空 BindingFlags 堆释放损坏与空指针解引用修复
+│   ├── test_emul_dsl_binding_flags.c  # CreateDescriptorSetLayout / GetDescriptorSetLayoutSupport 空 BindingFlags 堆释放损坏与空指针解引用修复
+│   └── test_emul_ssbo_array_atomic.c  # SSBO 描述符数组 OpAtomic* 下标丢失透明修复（BDA 影子地址表 + NonUniform + FS + UAB/VarCount）
 └── 05_vendor_private/             # 华为私有接口 / 包装层诊断设施
     ├── test_huawei_super_cache.c
     └── test_compute_batch_dump.c
@@ -49,7 +50,7 @@ tests/
 
 ## 运行方式
 
-- 运行全部 34 项（默认零闭源模式）：`./tests/run_tests.sh`
+- 运行全部 35 项（默认零闭源模式）：`./tests/run_tests.sh`
 - 仅运行指定激活方式分类：`./tests/run_tests.sh 03_ext_unlocked`
 - 按扩展名或关键字筛选：`./tests/run_tests.sh copy_commands2`
 - 兼容测试旧版 bundled 模式：`BUNDLE_VENDOR_LIBS=1 ./tests/run_tests.sh`

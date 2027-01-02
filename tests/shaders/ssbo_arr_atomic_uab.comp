@@ -1,0 +1,6 @@
+#version 460 core
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 2, std430) restrict buffer E { uint arr[16]; } e[];
+void main() {
+    atomicAdd(e[2].arr[0], 100u);
+}

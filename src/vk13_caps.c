@@ -13,6 +13,7 @@
 
 #include "m13_common.h"
 #include "vk13_caps.h"
+#include "wa/wa_bda_table.h"
 
 /* =========================================================================
  * Vulkan 1.3 capability unlocking, extension gating, feature validation,
@@ -503,7 +504,10 @@ static VkResult m13_validate_requested_features(VkPhysicalDevice pd, const VkDev
 static bool dev_pnext_needs_rewrite(VkStructureType st) {
     return st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 ||
            st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES ||
+           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES ||
            st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES ||
+           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES ||
+           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT ||
            st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR ||
            st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR ||
            st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES ||
@@ -603,6 +607,8 @@ VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDevice(
     int ns = 0;
     VkBaseOutStructure *prev = NULL;
     bool hasDynStruct = false, hasM4Struct = false, hasV13Struct = false;
+    bool hasBdaStruct = false, hasV12Struct = false;
+    bool wantBda = wa_bda_enabled();
     if (lastMut) {
         const VkBaseInStructure *tailAfter = NULL;
         local.pNext = NULL;
@@ -628,6 +634,13 @@ VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDevice(
                 ((VkPhysicalDeviceFeatures2 *)&slots[ns])->features.vertexPipelineStoresAndAtomics = VK_TRUE;
             } else if (slots[ns].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
                 ((VkPhysicalDeviceVulkan11Features *)&slots[ns])->protectedMemory = VK_FALSE;
+            } else if (slots[ns].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+                if (wantBda) ((VkPhysicalDeviceVulkan12Features *)&slots[ns])->bufferDeviceAddress = VK_TRUE;
+                hasV12Struct = true;
+            } else if (slots[ns].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES ||
+                       slots[ns].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT) {
+                if (wantBda) ((VkPhysicalDeviceBufferDeviceAddressFeatures *)&slots[ns])->bufferDeviceAddress = VK_TRUE;
+                hasBdaStruct = true;
             } else if (slots[ns].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES) {
                 ((VkPhysicalDeviceProtectedMemoryFeatures *)&slots[ns])->protectedMemory = VK_FALSE;
             } else if (slots[ns].sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
@@ -665,7 +678,15 @@ VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDevice(
         m4Extra.pNext = (void *)(uintptr_t)local.pNext;
         local.pNext = &m4Extra;
     }
+    VkPhysicalDeviceBufferDeviceAddressFeatures bdaExtra = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, NULL, VK_TRUE, VK_FALSE, VK_FALSE
+    };
+    if (wantBda && !hasBdaStruct && !hasV12Struct) {
+        bdaExtra.pNext = (void *)(uintptr_t)local.pNext;
+        local.pNext = &bdaExtra;
+    }
 
+    wa_bda_set_physical_device(pd);
     PFN_vkCreateDevice fn = (PFN_vkCreateDevice)m13_real_inst_proc("vkCreateDevice");
     VkResult r = fn(pd, &local, a, out);
     free(exts);

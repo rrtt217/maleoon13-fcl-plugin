@@ -1,0 +1,50 @@
+#version 460 core
+#extension GL_EXT_nonuniform_qualifier : require
+layout(local_size_x = 16, local_size_y = 1) in;
+
+layout(set = 0, binding = 2, std430) restrict buffer E {
+    vec4 pad;
+    uint val;
+    uint arr[];
+} e[256];
+
+layout(set = 0, binding = 3, std430) writeonly buffer Out {
+    uint r[32];
+} outb;
+
+shared uint sh[16];
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint wg = gl_WorkGroupID.x;
+    if (wg == 0u) {
+        sh[lane] = 0u;
+        barrier();
+        atomicAdd(sh[7u], 1u);
+        barrier();
+        if (lane == 7u) {
+            atomicAdd(e[2].arr[7u], sh[7u]);
+        }
+        memoryBarrierBuffer();
+        barrier();
+        if (lane == 0u) {
+            outb.r[0] = e[2].arr[7u];
+            outb.r[1] = atomicExchange(e[2].arr[1u], 777u);
+            outb.r[2] = atomicOr(e[2].arr[2u], 0x100u);
+            outb.r[3] = atomicCompSwap(e[2].arr[3u], 55u, 99u);
+            outb.r[4] = atomicCompSwap(e[2].arr[4u], 55u, 99u);
+        }
+    } else if (wg == 1u) {
+        uint slot = nonuniformEXT(2u + (lane & 3u));
+        atomicAdd(e[slot].arr[0u], 10u + (lane & 3u));
+        atomicMin(e[slot].arr[8u], 100u + lane);
+        atomicMax(e[slot].arr[9u], 100u + lane);
+        atomicAnd(e[slot].arr[10u], ~(1u << (lane & 3u)));
+        atomicXor(e[slot].arr[11u], 1u << (lane & 3u));
+        memoryBarrierBuffer();
+        barrier();
+        if (lane < 4u) {
+            outb.r[8u + lane] = e[nonuniformEXT(2u + lane)].arr[0u];
+        }
+    }
+}

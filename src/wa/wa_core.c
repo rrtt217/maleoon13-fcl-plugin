@@ -1,4 +1,5 @@
 #include "wa_internal.h"
+#include "wa_bda_table.h"
 
 /* =========================================================================
  * Shared state, locks, atomic fast-path counters, and proc table
@@ -566,6 +567,7 @@ void wa_on_destroy_device(VkDevice dev) {
     }
     pthread_rwlock_unlock(&g_waCbMapLock);
 
+    wa_bda_on_destroy_device(dev);
     WaRpRec *deadRps = NULL;
     WaDevState *deadDev = NULL;
     WaPipeRec *deadDynPipes = NULL;
@@ -706,6 +708,11 @@ PFN_vkVoidFunction wa_GetDeviceProcAddr(VkDevice dev, const char *name) {
     if (!strcmp(name, "vkCmdUpdateBuffer")) return (PFN_vkVoidFunction)wa_CmdUpdateBuffer;
     if (!strcmp(name, "vkCmdFillBuffer")) return (PFN_vkVoidFunction)wa_CmdFillBuffer;
     if (!strcmp(name, "vkUpdateDescriptorSets")) return (PFN_vkVoidFunction)wa_UpdateDescriptorSets;
+    if (!strcmp(name, "vkCreateDescriptorPool")) return (PFN_vkVoidFunction)wa_bda_CreateDescriptorPool;
+    if (!strcmp(name, "vkResetDescriptorPool")) return (PFN_vkVoidFunction)wa_bda_ResetDescriptorPool;
+    if (!strcmp(name, "vkDestroyDescriptorPool")) return (PFN_vkVoidFunction)wa_bda_DestroyDescriptorPool;
+    if (!strcmp(name, "vkAllocateDescriptorSets")) return (PFN_vkVoidFunction)wa_bda_AllocateDescriptorSets;
+    if (!strcmp(name, "vkFreeDescriptorSets")) return (PFN_vkVoidFunction)wa_bda_FreeDescriptorSets;
     if (!strcmp(name, "vkGetBufferDeviceAddress") || !strcmp(name, "vkGetBufferDeviceAddressKHR") ||
         !strcmp(name, "vkGetBufferDeviceAddressEXT")) {
         if (wa_proc3(dev, "vkGetBufferDeviceAddress", "vkGetBufferDeviceAddressKHR", "vkGetBufferDeviceAddressEXT"))

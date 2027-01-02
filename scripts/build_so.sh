@@ -40,7 +40,9 @@ clang -shared -fPIC -O2 -Wall -Wno-unused-function \
     "$ROOT/src/async_present.c" \
     "$ROOT/src/spv/shader_mod.c" "$ROOT/src/spv/spv_ac_merge.c" \
     "$ROOT/src/spv/spv_struct_split.c" "$ROOT/src/spv/spv_sudot_fix.c" \
+    "$ROOT/src/spv/spv_ssbo_atomic_bda.c" \
     "$ROOT/src/wa/wa_core.c" "$ROOT/src/wa/wa_empty_rp.c" \
     "$ROOT/src/wa/wa_gs_indirect.c" "$ROOT/src/wa/wa_vertex_stride.c" \
     "$ROOT/src/wa/wa_dyn_rendering.c" "$ROOT/src/wa/wa_sync.c" \
+    "$ROOT/src/wa/wa_bda_table.c" \
     -o "$BUILD/libmaleoon_wrap.so" -ldl

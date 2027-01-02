@@ -1,4 +1,5 @@
 #include "wa_internal.h"
+#include "wa_bda_table.h"
 
 /* =========================================================================
  * Bug 2: Indirect buffer memory/shadow tracking & GS indirect draw rewrite
@@ -128,7 +129,7 @@ VKAPI_ATTR VkResult VKAPI_CALL wa_AllocateMemory(VkDevice dev, const VkMemoryAll
                                                  const VkAllocationCallbacks *a, VkDeviceMemory *out) {
     wa_load_procs(dev);
     if (!g_waProcs.AllocateMemory) return VK_ERROR_INITIALIZATION_FAILED;
-    VkResult r = g_waProcs.AllocateMemory(dev, ai, a, out);
+    VkResult r = wa_bda_allocate_memory(dev, g_waProcs.AllocateMemory, ai, a, out);
     if (r == VK_SUCCESS && ai && out && *out) {
         WaMemRec *m = (WaMemRec *)calloc(1, sizeof(WaMemRec));
         if (m) {
@@ -280,6 +281,7 @@ VKAPI_ATTR VkResult VKAPI_CALL wa_BindBufferMemory(VkDevice dev, VkBuffer buf,
         pthread_mutex_lock(&g_waResLock);
         wa_record_bind_buf_mem_locked(buf, mem, memOffset);
         pthread_mutex_unlock(&g_waResLock);
+        wa_bda_on_bind_buffer_memory(dev, buf);
     }
     return r;
 }
@@ -298,6 +300,11 @@ VKAPI_ATTR VkResult VKAPI_CALL wa_BindBufferMemory2(VkDevice dev, uint32_t bindI
             }
         }
         pthread_mutex_unlock(&g_waResLock);
+        for (uint32_t i = 0; i < bindInfoCount; i++) {
+            if (pBindInfos[i].buffer && pBindInfos[i].memory) {
+                wa_bda_on_bind_buffer_memory(dev, pBindInfos[i].buffer);
+            }
+        }
     }
     return r;
 }
@@ -444,6 +451,7 @@ VKAPI_ATTR void VKAPI_CALL wa_UpdateDescriptorSets(VkDevice dev, uint32_t writeC
                                                    uint32_t copyCount, const VkCopyDescriptorSet *pCopies) {
     wa_load_procs(dev);
     wa_on_write_descriptors(writeCount, pWrites);
+    wa_bda_on_update_descriptors(dev, writeCount, pWrites, copyCount, pCopies);
     if (g_waProcs.UpdateDescriptorSets) g_waProcs.UpdateDescriptorSets(dev, writeCount, pWrites, copyCount, pCopies);
 }
 

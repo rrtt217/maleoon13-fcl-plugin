@@ -14,6 +14,8 @@
 #include "spv_ac_merge.h"
 #include "spv_struct_split.h"
 #include "spv_sudot_fix.h"
+#include "spv_ssbo_atomic_bda.h"
+#include "wa/wa_bda_table.h"
 #include "push_desc_emul.h"
 #include "hvgr_workarounds.h"
 
@@ -32,16 +34,28 @@ void smod_init_dev_funcs(VkDevice dev) {
     real_CreateComputePipelines = (PFN_vkCreateComputePipelines)m13_real_dev_proc(dev, "vkCreateComputePipelines");
 }
 
+#define SMOD_MAX_BDA_MAPS 16u
+
+typedef struct BdaModVariant {
+    uint32_t mapCount;
+    M13BdaBindingMap maps[SMOD_MAX_BDA_MAPS];
+    VkShaderModule mod;
+    struct BdaModVariant *next;
+} BdaModVariant;
+
 typedef struct ModRec {
     VkDevice dev;
     VkShaderModule mod;
     uint32_t *code;
     size_t bytes;
+    bool hasSsboArrAtomic;
+    BdaModVariant *bdaVars;
     struct ModRec *next;
 } ModRec;
 
 static ModRec *g_mods = NULL;
 static pthread_mutex_t g_modLock = PTHREAD_MUTEX_INITIALIZER;
+static volatile uint32_t g_bdaModCount = 0;
 
 static bool spv_has_compute_entry(const uint32_t *code, size_t bytes) {
     if (!code || bytes < 20 || (bytes & 3) != 0) return false;
@@ -61,12 +75,29 @@ static bool spv_has_compute_entry(const uint32_t *code, size_t bytes) {
     return false;
 }
 
+static void free_bda_vars(VkDevice dev, BdaModVariant *v, bool defer) {
+    while (v) {
+        BdaModVariant *nx = v->next;
+        if (v->mod) {
+            if (!defer || !wa_defer_destroy_shader_module(dev, v->mod)) {
+                if (real_DestroyShaderModule) real_DestroyShaderModule(dev, v->mod, NULL);
+            }
+        }
+        free(v);
+        v = nx;
+    }
+}
+
 void smod_on_destroy_device(VkDevice dev) {
     pthread_mutex_lock(&g_modLock);
     ModRec **pp = &g_mods;
     while (*pp) {
-        if ((*pp)->dev == dev) { ModRec *t = *pp; *pp = t->next; free(t->code); free(t); }
-        else pp = &(*pp)->next;
+        if ((*pp)->dev == dev) {
+            ModRec *t = *pp; *pp = t->next;
+            if (t->hasSsboArrAtomic) __atomic_sub_fetch(&g_bdaModCount, 1, __ATOMIC_RELEASE);
+            free_bda_vars(dev, t->bdaVars, false);
+            free(t->code); free(t);
+        } else pp = &(*pp)->next;
     }
     pthread_mutex_unlock(&g_modLock);
 }
@@ -208,38 +239,132 @@ VKAPI_ATTR VkResult VKAPI_CALL m13_CreateShaderModule(
     }
 
     VkResult r = real_CreateShaderModule(dev, useCi, a, out);
-    /* Only cache SPIR-V for compute shaders (reduces unified-memory footprint for large graphics shader packs) */
-    if (r == VK_SUCCESS && out && *out && useCi && useCi->pCode && useCi->codeSize > 0 &&
-        spv_has_compute_entry(useCi->pCode, useCi->codeSize)) {
-        ModRec *m = (ModRec *)calloc(1, sizeof(ModRec));
-        m->dev = dev;
-        m->mod = *out;
-        m->bytes = useCi->codeSize;
-        m->code = (uint32_t *)malloc(useCi->codeSize);
-        if (m->code) {
-            memcpy(m->code, useCi->pCode, useCi->codeSize);
-            pthread_mutex_lock(&g_modLock);
-            m->next = g_mods;
-            g_mods = m;
-            pthread_mutex_unlock(&g_modLock);
-        } else {
-            free(m);
+    /* Cache SPIR-V for compute shaders (failure dump) and any shader stage containing
+     * OpAtomic* on a StorageBuffer/Uniform descriptor array (lazy pipeline-time BDA rewrite). */
+    if (r == VK_SUCCESS && out && *out && useCi && useCi->pCode && useCi->codeSize > 0) {
+        bool isComp = spv_has_compute_entry(useCi->pCode, useCi->codeSize);
+        bool hasBda = wa_bda_enabled() && m13_spv_has_ssbo_array_atomic(useCi->pCode, useCi->codeSize);
+        if (isComp || hasBda) {
+            ModRec *m = (ModRec *)calloc(1, sizeof(ModRec));
+            if (m) {
+                m->dev = dev;
+                m->mod = *out;
+                m->bytes = useCi->codeSize;
+                m->hasSsboArrAtomic = hasBda;
+                m->code = (uint32_t *)malloc(useCi->codeSize);
+                if (m->code) {
+                    memcpy(m->code, useCi->pCode, useCi->codeSize);
+                    pthread_mutex_lock(&g_modLock);
+                    m->next = g_mods;
+                    g_mods = m;
+                    if (hasBda) __atomic_add_fetch(&g_bdaModCount, 1, __ATOMIC_RELEASE);
+                    pthread_mutex_unlock(&g_modLock);
+                } else {
+                    free(m);
+                }
+            }
         }
     }
     free(patchedCode);
     return r;
 }
 
+bool smod_maybe_rewrite_stage_bda(VkDevice dev, VkPipelineLayout layout,
+                                  VkPipelineShaderStageCreateInfo *ioStage) {
+    if (!ioStage || !ioStage->module || !layout) return false;
+    if (!wa_bda_enabled()) return false;
+    if (__atomic_load_n(&g_bdaModCount, __ATOMIC_ACQUIRE) == 0) return false;
+    if (!wa_bda_pl_has_maps(layout)) return false;
+
+    smod_init_dev_funcs(dev);
+    M13BdaBindingMap maps[SMOD_MAX_BDA_MAPS];
+    uint32_t mapCount = wa_bda_get_pl_maps(layout, maps, SMOD_MAX_BDA_MAPS);
+    if (mapCount == 0) return false;
+
+    uint32_t *srcCode = NULL;
+    size_t srcBytes = 0;
+    pthread_mutex_lock(&g_modLock);
+    ModRec *found = NULL;
+    for (ModRec *m = g_mods; m; m = m->next) {
+        if (m->mod == ioStage->module) { found = m; break; }
+    }
+    if (!found || !found->hasSsboArrAtomic || !found->code || !found->bytes) {
+        pthread_mutex_unlock(&g_modLock);
+        return false;
+    }
+    for (BdaModVariant *v = found->bdaVars; v; v = v->next) {
+        if (v->mapCount == mapCount && memcmp(v->maps, maps, mapCount * sizeof(maps[0])) == 0) {
+            ioStage->module = v->mod;
+            pthread_mutex_unlock(&g_modLock);
+            return true;
+        }
+    }
+    srcBytes = found->bytes;
+    srcCode = (uint32_t *)malloc(srcBytes);
+    if (srcCode) memcpy(srcCode, found->code, srcBytes);
+    pthread_mutex_unlock(&g_modLock);
+
+    if (!srcCode) return false;
+    uint32_t *newCode = NULL;
+    size_t newBytes = 0;
+    bool didRewrite = m13_spv_rewrite_ssbo_array_atomic_bda(srcCode, srcBytes, maps, mapCount, &newCode, &newBytes);
+    free(srcCode);
+    if (!didRewrite || !newCode) return false;
+
+    VkShaderModuleCreateInfo smci = {
+        VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, newBytes, newCode
+    };
+    VkShaderModule newMod = VK_NULL_HANDLE;
+    VkResult r = real_CreateShaderModule ? real_CreateShaderModule(dev, &smci, NULL, &newMod) : VK_ERROR_INITIALIZATION_FAILED;
+    free(newCode);
+    if (r != VK_SUCCESS || !newMod) return false;
+
+    BdaModVariant *nv = (BdaModVariant *)calloc(1, sizeof(BdaModVariant));
+    bool stored = false;
+    pthread_mutex_lock(&g_modLock);
+    for (ModRec *m = g_mods; m; m = m->next) {
+        if (m->mod == ioStage->module) {
+            if (nv) {
+                nv->mapCount = mapCount;
+                memcpy(nv->maps, maps, mapCount * sizeof(maps[0]));
+                nv->mod = newMod;
+                nv->next = m->bdaVars;
+                m->bdaVars = nv;
+                stored = true;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_modLock);
+    if (!stored) {
+        free(nv);
+        if (real_DestroyShaderModule) real_DestroyShaderModule(dev, newMod, NULL);
+        return false;
+    }
+    ioStage->module = newMod;
+    m13_inc_stat(M13_STAT_BDA_FIX);
+    return true;
+}
+
 VKAPI_ATTR void VKAPI_CALL m13_DestroyShaderModule(
     VkDevice dev, VkShaderModule mod, const VkAllocationCallbacks *a) {
+    BdaModVariant *deadVars = NULL;
     pthread_mutex_lock(&g_modLock);
     ModRec **pp = &g_mods;
     while (*pp) {
-        if ((*pp)->mod == mod) { ModRec *t = *pp; *pp = t->next; free(t->code); free(t); break; }
+        if ((*pp)->mod == mod) {
+            ModRec *t = *pp; *pp = t->next;
+            if (t->hasSsboArrAtomic) __atomic_sub_fetch(&g_bdaModCount, 1, __ATOMIC_RELEASE);
+            deadVars = t->bdaVars;
+            free(t->code); free(t);
+            break;
+        }
         pp = &(*pp)->next;
     }
     pthread_mutex_unlock(&g_modLock);
-    if (mod && wa_defer_destroy_shader_module(dev, mod)) return;
+    bool deferred = (mod && wa_defer_destroy_shader_module(dev, mod));
+    if (deadVars) free_bda_vars(dev, deadVars, deferred);
+    if (deferred) return;
     if (real_DestroyShaderModule) real_DestroyShaderModule(dev, mod, a);
 }
 
@@ -365,14 +490,34 @@ VKAPI_ATTR VkResult VKAPI_CALL m13_CreateComputePipelines(
     const VkComputePipelineCreateInfo *cis, const VkAllocationCallbacks *a, VkPipeline *out) {
     m13_init_all_dev_funcs(dev);
     if (!cis || !n || !out) return real_CreateComputePipelines(dev, cache, n, cis, a, out);
+
+    /* Apply lazy pipeline-time BDA rewrite for SSBO descriptor-array OpAtomic* */
+    VkComputePipelineCreateInfo *rwCis = NULL;
+    const VkComputePipelineCreateInfo *useCis = cis;
+    if (__atomic_load_n(&g_bdaModCount, __ATOMIC_ACQUIRE) > 0) {
+        for (uint32_t i = 0; i < n; i++) {
+            VkPipelineShaderStageCreateInfo st = cis[i].stage;
+            if (smod_maybe_rewrite_stage_bda(dev, cis[i].layout, &st)) {
+                if (!rwCis) {
+                    rwCis = (VkComputePipelineCreateInfo *)malloc(sizeof(*rwCis) * n);
+                    if (!rwCis) break;
+                    memcpy(rwCis, cis, sizeof(*rwCis) * n);
+                }
+                rwCis[i].stage = st;
+            }
+        }
+        if (rwCis) useCis = rwCis;
+    }
+
     /* Fast path: let vendor driver compile the entire batch in parallel.
      * Positive VkResult (e.g. VK_PIPELINE_COMPILE_REQUIRED) is not an error. */
-    VkResult br = real_CreateComputePipelines(dev, cache, n, cis, a, out);
-    if (br >= VK_SUCCESS) return br;
+    VkResult br = real_CreateComputePipelines(dev, cache, n, useCis, a, out);
+    if (br >= VK_SUCCESS) { free(rwCis); return br; }
 
     if (n == 1) {
         out[0] = VK_NULL_HANDLE;
         dump_failed_compute(dev, &cis[0], br);
+        free(rwCis);
         return br;
     }
 
@@ -380,7 +525,7 @@ VKAPI_ATTR VkResult VKAPI_CALL m13_CreateComputePipelines(
     for (uint32_t i = 0; i < n; i++) {
         if (out[i] != VK_NULL_HANDLE) continue;
         VkPipeline one = VK_NULL_HANDLE;
-        VkResult r = real_CreateComputePipelines(dev, cache, 1, &cis[i], a, &one);
+        VkResult r = real_CreateComputePipelines(dev, cache, 1, &useCis[i], a, &one);
         if (r == VK_SUCCESS) {
             out[i] = one;
         } else {
@@ -389,5 +534,6 @@ VKAPI_ATTR VkResult VKAPI_CALL m13_CreateComputePipelines(
             dump_failed_compute(dev, &cis[i], r);
         }
     }
+    free(rwCis);
     return firstErr;
 }

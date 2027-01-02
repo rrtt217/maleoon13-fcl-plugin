@@ -68,6 +68,10 @@ glslangValidator -V "$ROOT/tests/shaders/spv_struct_split.comp" -o "$WORK/spv_st
 glslangValidator -V "$ROOT/tests/shaders/gs_tri.geom" -o "$WORK/gs_tri.spv"
 glslangValidator -V "$ROOT/tests/shaders/vb2_dual.vert" -o "$WORK/vb2_dual_v.spv"
 glslangValidator -V "$ROOT/tests/shaders/vb2_dual.frag" -o "$WORK/vb2_dual_f.spv"
+glslangValidator -V --target-env vulkan1.3 "$ROOT/tests/shaders/ssbo_arr_atomic.comp" -o "$WORK/ssbo_arr_atomic.spv"
+glslangValidator -V --target-env vulkan1.3 "$ROOT/tests/shaders/ssbo_arr_atomic_fs.vert" -o "$WORK/ssbo_arr_atomic_fs_v.spv"
+glslangValidator -V --target-env vulkan1.3 "$ROOT/tests/shaders/ssbo_arr_atomic.frag" -o "$WORK/ssbo_arr_atomic_fs_f.spv"
+glslangValidator -V --target-env vulkan1.3 "$ROOT/tests/shaders/ssbo_arr_atomic_uab.comp" -o "$WORK/ssbo_arr_atomic_uab.spv"
 
 # 为 wg_zero.spv 与 wg_zero_struct.spv 注入 OpConstantNull Workgroup 初始化器
 python3 - "$WORK/wg_zero.spv" "$WORK/wg_zero_struct.spv" <<'PY'

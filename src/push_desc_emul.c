@@ -11,6 +11,7 @@
 #include "m13_common.h"
 #include "push_desc_emul.h"
 #include "hvgr_workarounds.h"
+#include "wa/wa_bda_table.h"
 
 /* =========================================================================
  * VK_KHR_push_descriptor + DescriptorUpdateTemplate incremental emulation
@@ -447,7 +448,9 @@ VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDescriptorSetLayout(
     bool isPush = (ci->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) != 0;
     local.flags = ci->flags & ~(VkDescriptorSetLayoutCreateFlags)VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
     wa_sanitize_dsl_create_info(&local);
-    VkResult r = real_CreateDescriptorSetLayout(dev, &local, a, out);
+    VkResult r = isPush
+        ? real_CreateDescriptorSetLayout(dev, &local, a, out)
+        : wa_bda_create_dsl(dev, real_CreateDescriptorSetLayout, &local, a, out);
     if (r == VK_SUCCESS && out && *out && isPush) {
         pthread_mutex_lock(&g_pushLock);
         LayoutRec *rec = (LayoutRec *)calloc(1, sizeof(LayoutRec));
@@ -483,6 +486,7 @@ VKAPI_ATTR void VKAPI_CALL m13_DestroyDescriptorSetLayout(
         }
         pthread_mutex_unlock(&g_pushLock);
     }
+    wa_bda_on_destroy_dsl(layout);
     if (real_DestroyDescriptorSetLayout) real_DestroyDescriptorSetLayout(dev, layout, a);
 }
 
@@ -505,6 +509,7 @@ VKAPI_ATTR VkResult VKAPI_CALL m13_CreatePipelineLayout(
     m13_init_all_dev_funcs(dev);
     VkResult r = real_CreatePipelineLayout(dev, ci, a, out);
     if (r == VK_SUCCESS && out && *out) {
+        wa_bda_on_create_pl(dev, ci, *out);
         pthread_mutex_lock(&g_pushLock);
         PipeLayoutRec *pr = (PipeLayoutRec *)calloc(1, sizeof(PipeLayoutRec));
         pr->dev = dev;
@@ -538,6 +543,7 @@ VKAPI_ATTR void VKAPI_CALL m13_DestroyPipelineLayout(
         pp = &(*pp)->next;
     }
     pthread_mutex_unlock(&g_pushLock);
+    wa_bda_on_destroy_pl(pl);
     if (pl && wa_defer_destroy_pipeline_layout(dev, pl)) return;
     if (real_DestroyPipelineLayout) real_DestroyPipelineLayout(dev, pl, a);
 }

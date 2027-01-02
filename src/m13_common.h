@@ -38,7 +38,8 @@ enum M13StatIdx {
     M13_STAT_GS_IND_DIR   = 21,
     M13_STAT_SPV_AC       = 22,
     M13_STAT_DSL_FIX      = 23,
-    M13_STAT_COUNT        = 24
+    M13_STAT_BDA_FIX      = 24,
+    M13_STAT_COUNT        = 25
 };
 
 extern uint32_t g_m13_stats[M13_STAT_COUNT];

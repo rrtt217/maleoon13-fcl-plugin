@@ -168,6 +168,7 @@ typedef struct WaBufRec {
     bool hasShadowValid;
     uint8_t *shadow;
     VkDeviceSize shadowSize;
+    VkDeviceAddress bdaAddr;
     struct WaBufRec *next;
 } WaBufRec;
 
