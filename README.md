@@ -53,17 +53,25 @@ maleoon13-fcl-plugin/
 
 头文件目录自动探测顺序：环境变量 `VULKAN_INCLUDE_DIR` → `$HOME/maleoon13/hdrs/include` → Termux 默认 include（`$PREFIX/include`）。
 
-### 一键构建（默认纯开源零闭源 APK，~57 KB）
+### 一键构建 FCL APK（默认纯开源零闭源 APK）
 ```sh
 ./scripts/build_apk.sh
 ```
-输出：`build/out/Maleoon-VK13-FCL-Driver-v<versionName>.apk`（版本号自动读取 `AndroidManifest.xml`，**无需收集任何厂商闭源或系统 `.so`**）。
+输出：`build/out/Maleoon-VK13-FCL-Driver-v<versionName>.apk`（版本号自动读取 `AndroidManifest.xml`，**无需收集任何厂商闭源或系统 `.so`**）。传入 `--adpkg` 可在同一命令中顺便生成 `.adpkg`。
+
+### 构建 AdrenoTools 兼容驱动包（`.adpkg`）
+适用于支持 AdrenoTools `.adpkg` 驱动包的启动器/模拟器（如 Starling、Zalith 等，仅需 `clang` 与 `python3`，无需 Java/`aapt2`/`d8`/`apksigner`）：
+```sh
+./scripts/build_adpkg.sh
+```
+输出：`build/out/Maleoon-VK13-Driver-v<versionName>.adpkg`（ZIP 内含标准 `schemaVersion=1` 的 `meta.json` 与 `libmaleoon_wrap.so`；支持 `--regen-spv`、`--bundle-vendor`、`--skip-build`）。
 
 如需兼容旧版“内置厂商库”本地打包方式，可传 `--bundle-vendor`（原厂驱动来源默认 `$HOME/hvgr`，可通过 `export VENDOR_DIR=/path/to/libs` 覆盖）：
 ```sh
 ./scripts/build_apk.sh --bundle-vendor
+./scripts/build_adpkg.sh --bundle-vendor
 ```
-输出：`build/out/Maleoon-VK13-FCL-Driver-v<versionName>-bundled.apk`。
+输出：`build/out/Maleoon-VK13-FCL-Driver-v<versionName>-bundled.apk` / `Maleoon-VK13-Driver-v<versionName>-bundled.adpkg`。
 
 若修改了 `src/divisor_expand.comp`，先重生成内嵌 SPIR-V 头再打包（也可 `./scripts/build_apk.sh --regen-spv` 一步完成）：
 ```sh

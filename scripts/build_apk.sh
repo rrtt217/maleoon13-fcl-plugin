@@ -4,6 +4,7 @@
 # 可选参数：
 #   --regen-spv       从 divisor_expand.comp 重新生成 SPIR-V 头文件
 #   --bundle-vendor   兼容模式：同时打包本地收集的原厂与系统共享库（输出 *-bundled.apk）
+#   --adpkg           顺便输出 AdrenoTools 兼容驱动包 (.adpkg)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
@@ -14,46 +15,25 @@ VERSION_CODE="$(sed -n 's/.*android:versionCode="\([^"]*\)".*/\1/p' "$MANIFEST" 
 
 REGEN_SPV="${REGEN_SPV:-0}"
 BUNDLE_VENDOR_LIBS="${BUNDLE_VENDOR_LIBS:-0}"
+BUILD_ADPKG="${BUILD_ADPKG:-0}"
 for arg in "$@"; do
     case "$arg" in
         --regen-spv) REGEN_SPV=1 ;;
         --bundle-vendor) BUNDLE_VENDOR_LIBS=1 ;;
-        *) echo "未知参数: $arg（支持 --regen-spv / --bundle-vendor）" >&2; exit 1 ;;
+        --adpkg) BUILD_ADPKG=1 ;;
+        *) echo "未知参数: $arg（支持 --regen-spv / --bundle-vendor / --adpkg）" >&2; exit 1 ;;
     esac
 done
 
-# Vulkan 头文件目录自动探测（可通过 VULKAN_INCLUDE_DIR 覆盖）
-if [ -n "${VULKAN_INCLUDE_DIR:-}" ]; then
-    INC="$VULKAN_INCLUDE_DIR"
-elif [ -d "$HOME/maleoon13/hdrs/include/vulkan" ]; then
-    INC="$HOME/maleoon13/hdrs/include"
-elif [ -f /data/data/com.termux/files/usr/include/vulkan/vulkan.h ]; then
-    INC="/data/data/com.termux/files/usr/include"
-else
-    echo "错误: 未找到 Vulkan 头文件，请设置 VULKAN_INCLUDE_DIR 指向包含 vulkan/vulkan.h 的 include 目录" >&2
-    exit 1
-fi
-
 mkdir -p "$BUILD/out"
 
-# 1) 可选：重新生成 SPIR-V 头
-if [ "$REGEN_SPV" = "1" ]; then
-    "$ROOT/scripts/gen_spv_header.sh"
-fi
-
-# 2) 可选：仅在 --bundle-vendor 兼容模式下收集闭源厂商库与系统支撑库
+# 1) 可选：仅在 --bundle-vendor 兼容模式下收集闭源厂商库与系统支撑库
 if [ "$BUNDLE_VENDOR_LIBS" = "1" ] && [ "${SKIP_VENDOR_COLLECT:-0}" != "1" ]; then
     "$ROOT/scripts/collect_vendor_libs.sh" "$BUILD/vendor_libs"
 fi
 
-# 3) 编译 C 包装层（含零闭源 sphal 加载器、语义特征码解锁器、内置零配置异步呈现引擎、毕昇大结构体拆分修复、原厂驱动逻辑缺陷透明修复）
-clang -shared -fPIC -O2 -Wall -Wno-unused-function \
-    -I"$INC" -I"$ROOT/src" \
-    "$ROOT/src/maleoon_fcl.c" "$ROOT/src/vendor_loader.c" \
-    "$ROOT/src/divisor_emul.c" "$ROOT/src/async_present.c" \
-    "$ROOT/src/spv_ac_merge.c" "$ROOT/src/spv_struct_split.c" \
-    "$ROOT/src/hvgr_workarounds.c" \
-    -o "$BUILD/libmaleoon_wrap.so" -ldl
+# 2) 编译 C 包装层（含零闭源 sphal 加载器、语义特征码解锁器、内置零配置异步呈现引擎、毕昇访问链与大结构体修复、原厂驱动逻辑缺陷透明修复）
+REGEN_SPV="$REGEN_SPV" "$ROOT/scripts/build_so.sh"
 echo "[1/5] 编译 libmaleoon_wrap.so 完成"
 
 # 4) Java 编译与 D8 dex
@@ -107,3 +87,8 @@ apksigner sign --ks "$KS" --ks-key-alias maleoon --ks-pass pass:maleoon123 --key
 apksigner verify --verbose "$OUT"
 echo "[5/5] 签名完成: $OUT ($(stat -c%s "$OUT") bytes)"
 sha256sum "$OUT"
+
+if [ "$BUILD_ADPKG" = "1" ]; then
+    SKIP_BUILD=1 SKIP_VENDOR_COLLECT=1 BUNDLE_VENDOR_LIBS="$BUNDLE_VENDOR_LIBS" \
+        "$ROOT/scripts/build_adpkg.sh"
+fi

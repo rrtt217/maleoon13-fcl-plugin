@@ -25,7 +25,9 @@
 | `src/spv_struct_split.{c,h}` | 透明拆分 >256 成员 `Block`/`BufferBlock` `OpTypeStruct`（绕过毕昇丢弃 `member_idx >= 256` `Offset` 缺陷；`M13_NO_SPV_STRUCT_SPLIT=1` 可关闭） |
 | `src/spv_ac_merge.{c,h}` | 透明合并链式 `OpAccessChain` / `OpInBoundsAccessChain`（含中间 `OpCopyObject` 穿透与 `NonUniform` 装饰传播，绕过毕昇单层解包导致 `OpAtomic*` 崩溃；`M13_NO_SPV_AC_MERGE=1` 可关闭） |
 | `src/hvgr_workarounds.{c,h}` | 原厂驱动确定性逻辑缺陷透明修复：≥9 `LOAD_OP_LOAD` 表面空 Pass GPU Reset（`M13_NO_EMPTY_RP_FIX=1` 关闭）、GS 间接绘制二次方步长与 128 MB/draw VA/RAM 耗尽（主机写入转直接绘制，`M13_NO_GS_INDIRECT_DIRECT=1` / `M13_NO_GS_INDIRECT_FIX=1` 关闭）、`BindVertexBuffers2` 空指针/跨槽清零/`VK_WHOLE_SIZE`、`BeginRendering` 深度/模板清除与空视图丢失、`PipelineBarrier(2)` / `WaitEvents2` 修复、`CreateDescriptorSetLayout` / `GetDescriptorSetLayoutSupport` 空 `BindingFlags` 与悬空 `pBindings` 修复（`M13_NO_DSL_FIX=1` 关闭） |
-| `scripts/build_apk.sh` | 构建纯开源 APK（默认）及 `build/libmaleoon_wrap.so`；`--regen-spv` 重生头，`--bundle-vendor` 旧版离线打包 |
+| `scripts/build_so.sh` | 统一编译 `build/libmaleoon_wrap.so`（供 `build_apk.sh` 与 `build_adpkg.sh` 共用；支持 `--regen-spv`） |
+| `scripts/build_apk.sh` | 构建纯开源 FCL APK（默认）及 `build/libmaleoon_wrap.so`；`--regen-spv` 重生头，`--bundle-vendor` 旧版离线打包，`--adpkg` 顺便打包 `.adpkg` |
+| `scripts/build_adpkg.sh` | 构建 AdrenoTools 兼容驱动包（`.adpkg`，含 `meta.json` + `libmaleoon_wrap.so`，无需 Java/aapt2/apksigner；支持 `--regen-spv` / `--bundle-vendor` / `--skip-build`） |
 | `tests/common/m13_test.h` | 测试公共 Vulkan 加载、内存、Buffer/Image/SPV 助手 |
 | `tests/redirect_isolated.c` | 模拟 FCL `hook.c` 的隔离 `driverNs` 加载器 |
 | `tests/run_tests.sh` | 自动发现并运行 `tests/0*/*.c`（支持分类或关键字参数过滤） |
@@ -38,7 +40,7 @@
   - C 语法：`gcc -fsyntax-only -Wall -Wno-unused-parameter -Wno-missing-field-initializers -Itests tests/0{2,3,4,5}_*/*.c`（`01_loader/*` 依赖 Android `<android/dlext.h>`，仅在 Termux 编译）。
 - **Termux 真机验证**：
   - 临时文件写 `$TMPDIR`（Termux 无 `/tmp`）。
-  - 改了 `src/` 必须先跑 `./scripts/build_apk.sh` 更新 `build/libmaleoon_wrap.so`（改了 `divisor_expand.comp` 加 `--regen-spv`）。
+  - 改了 `src/` 必须先跑 `./scripts/build_apk.sh`（或仅更新 `.so`/`.adpkg` 时跑 `./scripts/build_adpkg.sh`）更新 `build/libmaleoon_wrap.so`（改了 `divisor_expand.comp` 加 `--regen-spv`）。
   - 全量测试：`./tests/run_tests.sh`（默认零闭源、`env -u LD_LIBRARY_PATH`、`LD_PRELOAD=libredirect_iso.so`）。
   - 单项/分类：`./tests/run_tests.sh 03_ext_unlocked` 或 `./tests/run_tests.sh copy_commands2`。
 
