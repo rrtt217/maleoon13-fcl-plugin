@@ -11,9 +11,9 @@ tests/
 │   ├── test_present_sync.c        # vkQueueSignalReleaseImageANDROID 同步兜底开关
 │   └── test_present_async.c       # ANativeWindow 异步防闪回 (SDL3/pojav/cancel/disable)
 ├── 02_core_unlocked/              # Core 版本/属性/Features/校验器补丁解锁
-│   ├── test_vk13_props_features.c # apiVersion 1.3.0 / Vulkan13Properties / protectedMemory=0 / 13/15 特性 / demote&term 禁用
+│   ├── test_vk13_props_features.c # apiVersion 1.3.0 / Vulkan13Properties / protectedMemory=0 / 13/15 特性 / demote&term 禁用 / CreateDevice 不支持特性拒绝
 │   ├── test_vertex_pipeline_stores.c # vertexPipelineStoresAndAtomics (GPU 幂等写 + 2x TBDR atomic quirk 记录)
-│   └── test_variable_multisample_rate.c # variableMultisampleRate (0 附件 RP 1x vs 4x gl_SampleMaskIn 64/64)
+│   └── test_variable_multisample_rate.c # variableMultisampleRate 诚实报 VK_FALSE、拒绝启用及跨 Subpass 1x/4x MSAA 验证
 ├── 03_ext_unlocked/               # 原厂隐藏扩展解锁 / KHR·EXT 别名映射（一扩展一文件）
 │   ├── test_ext_dynamic_rendering.c
 │   ├── test_ext_copy_commands2.c
