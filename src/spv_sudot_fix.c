@@ -16,7 +16,7 @@
 #define SPV_OP_SELECT           169u
 #define SPV_OP_IEQUAL           170u
 #define SPV_OP_ULESS_THAN       176u
-#define SPV_OP_SGE              179u
+#define SPV_OP_SGE              175u
 #define SPV_OP_SHR_ARITH        195u
 #define SPV_OP_BITWISE_AND      199u
 #define SPV_OP_SUDOT            4452u
