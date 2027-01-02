@@ -16,15 +16,16 @@
 
 | 路径 | 职责 |
 |---|---|
-| `src/maleoon_fcl.c` | `HMI` / `GIPA` / `GDPA` 拦截、Vulkan 1.3 解锁、`kUnlockedExts[]`、`kAliases[]`、`push_descriptor` 模拟、SNORM→FP16 替换、`super_cache` 开启、compute 批处理/转储、退出期 `pthread_mutex_destroy` no-op |
+| `src/maleoon_fcl.c` | `HMI` / `GIPA` / `GDPA` 拦截、Vulkan 1.3 解锁、`kUnlockedExts[]`、`kAliases[]`、`GDPA` 按设备扩展门控、`vkCreateDevice` 不支持特性校验、`FormatFeatureFlags2` 补位、`GetDevice*MemoryRequirements` 一致化、`LocalSizeId` 覆盖剥离、`push_descriptor` 模拟、SNORM→FP16 替换、`super_cache` 开启、compute 批处理/转储、退出期 `pthread_mutex_destroy` no-op |
 | `src/vendor_loader.{c,h}` | 零闭源 `sphal` + `ANDROID_DLEXT_USE_LIBRARY_FD` 加载原厂 ICD；ARM64 语义扫描解锁 `vertexPipelineStoresAndAtomics` 校验器 |
 | `src/async_present.{c,h}` | 跨命名空间探测 SDL3 / `pojav_environ` 窗口，后台 FIFO 线程异步 `queueBuffer`（`M13_ASYNC_PRESENT=0` 关闭） |
-| `src/divisor_emul.{c,h}` | `VK_EXT_vertex_attribute_divisor` compute 预展开、伴随 CB、屏障合并与生命周期回收 |
+| `src/divisor_emul.{c,h}` | `VK_EXT/KHR_vertex_attribute_divisor` compute 预展开（含 `Draw[Indexed]IndirectCount` 与二级 CB `ExecuteCommands`）、伴随 CB、屏障合并与生命周期回收 |
 | `src/divisor_expand.comp` / `src/divisor_spv.h` | 预展开 compute shader 与预生成 SPIR-V 头（改 `.comp` 后需重跑 `scripts/gen_spv_header.sh` 或 `build_apk.sh --regen-spv`） |
 | `src/fmt_sub.h` | 7 种 SNORM 渲染目标 → FP16 映射声明 |
 | `src/spv_struct_split.{c,h}` | 透明拆分 >256 成员 `Block`/`BufferBlock` `OpTypeStruct`（绕过毕昇丢弃 `member_idx >= 256` `Offset` 缺陷；`M13_NO_SPV_STRUCT_SPLIT=1` 可关闭） |
 | `src/spv_ac_merge.{c,h}` | 透明合并链式 `OpAccessChain` / `OpInBoundsAccessChain`（含中间 `OpCopyObject` 穿透与 `NonUniform` 装饰传播，绕过毕昇单层解包导致 `OpAtomic*` 崩溃；`M13_NO_SPV_AC_MERGE=1` 可关闭） |
-| `src/hvgr_workarounds.{c,h}` | 原厂驱动确定性逻辑缺陷透明修复：≥9 `LOAD_OP_LOAD` 表面空 Pass GPU Reset（`M13_NO_EMPTY_RP_FIX=1` 关闭）、GS 间接绘制二次方步长与 128 MB/draw VA/RAM 耗尽（主机写入转直接绘制，`M13_NO_GS_INDIRECT_DIRECT=1` / `M13_NO_GS_INDIRECT_FIX=1` 关闭）、`BindVertexBuffers2` 空指针/跨槽清零/`VK_WHOLE_SIZE`、`BeginRendering` 深度/模板清除与空视图丢失、`PipelineBarrier(2)` / `WaitEvents2` 修复、`CreateDescriptorSetLayout` / `GetDescriptorSetLayoutSupport` 空 `BindingFlags` 与悬空 `pBindings` 修复（`M13_NO_DSL_FIX=1` 关闭） |
+| `src/spv_sudot_fix.{c,h}` | 透明降级 `v{2,3,4}i16 -> i32` `OpSUDot` / `OpSUDotAccSat`（绕过毕昇将 `mul(sext i16, zext i16)` 错选为 `SMUL16` 及饱和回绕缺陷；`M13_NO_SPV_SUDOT_FIX=1` 可关闭） |
+| `src/hvgr_workarounds.{c,h}` | 原厂驱动确定性逻辑缺陷透明修复：≥9 `LOAD_OP_LOAD` 表面空 Pass GPU Reset（`M13_NO_EMPTY_RP_FIX=1` 关闭）、GS 间接绘制二次方步长与 128 MB/draw VA/RAM 耗尽（主机写入转直接绘制，`M13_NO_GS_INDIRECT_DIRECT=1` / `M13_NO_GS_INDIRECT_FIX=1` 关闭）、`BindVertexBuffers2` 空指针/跨槽清零/`VK_WHOLE_SIZE`/非对齐 stride 静态管线特化、`BeginRendering` 深度/模板清除、空视图、单方面绑定与 `SUSPENDING`/`RESUMING` 拆分为独立 Pass（`M13_NO_SUSPEND_SPLIT=1` 关闭）、`PipelineBarrier(2)` / `WaitEvents2` / `QueueSubmit2` 高位 stage 修复、`CreateDescriptorSetLayout` / `GetDescriptorSetLayoutSupport` 空 `BindingFlags` 与悬空 `pBindings` 修复（`M13_NO_DSL_FIX=1` 关闭） |
 | `scripts/build_so.sh` | 统一编译 `build/libmaleoon_wrap.so`（供 `build_apk.sh` 与 `build_adpkg.sh` 共用；支持 `--regen-spv`） |
 | `scripts/build_apk.sh` | 构建纯开源 FCL APK（默认）及 `build/libmaleoon_wrap.so`；`--regen-spv` 重生头，`--bundle-vendor` 旧版离线打包，`--adpkg` 顺便打包 `.adpkg` |
 | `scripts/build_adpkg.sh` | 构建 AdrenoTools 兼容驱动包（`.adpkg`，含 `meta.json` + `libmaleoon_wrap.so`，无需 Java/aapt2/apksigner；支持 `--regen-spv` / `--bundle-vendor` / `--skip-build`） |
@@ -66,14 +67,19 @@
   - `shaderInt64`、`VK_EXT_shader_atomic_float`；
   - `VK_EXT_shader_demote_to_helper_invocation`：`LLVM ERROR: Cannot select: intrinsic %llvm.hivoyager.helper.mask`（即使仅写 `demote;` 不调 `helperInvocationEXT()` 也崩溃）；
   - `VK_KHR_shader_terminate_invocation`：`LLVM ERROR: Cannot select: intrinsic %llvm.hivoyager.terminate`。
-- **硬件静默失效**：`logicOp`、`dualSrcBlend`（含 `extendedDynamicState2LogicOp` / `PatchControlPoints`）。
+- **硬件静默失效或挂死（必须禁用）**：
+  - `logicOp`、`dualSrcBlend`（含 `extendedDynamicState2LogicOp` / `PatchControlPoints`）；
+  - `variableMultisampleRate`：0 附件单 Subpass 内混用采样率会触发 Maleoon TBDR 硬件挂死（`<GPU> RecoverCqError` / `VK_ERROR_DEVICE_LOST`，包括单 tile 降采样 `4x→1x` 以及多 tile 32×32 升采样 `2x→4x`）；**禁止伪造为 `VK_TRUE`**，保持原厂诚实的 `VK_FALSE`（通过 `vkCmdNextSubpass` 拆分为独立 Subpass 可正常使用不同采样率）。
 - **已验证的非 Conformant / 特殊行为**：
   - `vertexPipelineStoresAndAtomics`：幂等 SSBO 写精确，但 TBDR 下顶点 `atomicAdd` 执行 **2 次**。
-  - `variableMultisampleRate`：0 附件 RP 下直写每像素 `gl_SampleMaskIn[0]` 在 1x（`0x1`）/ 4x（`0xf`）64/64 精确；但片元 `atomicAnd`/`atomicOr` 组合读 `gl_SampleMaskIn` 存在异常。
-  - `VK_KHR_shader_integer_dot_product`：运算结果精确，但原厂 `*Accelerated` 属性均报 `0`。
+  - `VK_KHR_shader_integer_dot_product`：原厂 `*Accelerated` 属性均报 `0`；此外毕昇 LLVM 后端将 `mul(sext i16, zext i16)` 错选为有符号 `SMUL16` 且 `OpSUDotAccSat` 回绕而非饱和，导致 `v{2,3,4}i16 -> i32` `OpSUDot*` 全部高 16 位错误；包装层在 `m13_CreateShaderModule` 中通过 `src/spv_sudot_fix.c` 分解为 `sext*sext + ((sext(a) & (sext(b) >>a 31)) << 16)` + 64 位 `(lo, hi)` 饱和累加透明修复（`M13_NO_SPV_SUDOT_FIX=1` 可关闭，CTS `09_integer_dot_product` 1,392/1,392 100% 通过）。
+  - `VK_KHR_maintenance4`：毕昇错误地将 `OpExecutionModeId LocalSizeId` 置于 `BuiltIn WorkgroupSize` 之前（触发 `Alloc_memory_context error: size is invalid!`），包装层在 `m13_CreateShaderModule` Pass 0 透明剥离被 `BuiltIn WorkgroupSize` 覆盖的 `LocalSizeId`；同时拦截 `vkGetDevice{Buffer,Image}MemoryRequirements[KHR]` 与 `div_CreateBuffer`/`m13_CreateImage` 保持一致。**已知未修复编译器缺陷**：前光栅化阶段间（`VS/TC/TE → GS/TC/TE`）输出向量宽于输入向量（如 `vec4 → vec2/vec3`）时毕昇存在 inter-stage varying 布局不匹配（`-> frag` 全部正常，CTS 30 条 `interface_matching.vector_length` 失败）。
+  - `VK_KHR_synchronization2`：CTS 中 23 条 `*_read_vertex_input` 失败源于 CTS 顶点着色器不写 `gl_Position` 且仅在 VS 写 SSBO，Maleoon TBDR 会在未写 `gl_Position` 时跳过顶点图元；常规带有效 `gl_Position` 的 `VERTEX_ATTRIBUTE_INPUT` 同步正常。
   - `VK_EXT_pipeline_creation_cache_control`：图形管线仅改 `colorWriteMask` 时原厂直接复用已编 shader 返回 `VK_SUCCESS`；测批次 miss 需更换 shader stage。
-  - `VK_EXT_vertex_attribute_divisor`：按 Vulkan 规范为 `StepIndex = firstInstance + floor((instanceIndex - firstInstance) / divisor)`（即 `firstInstance + i / divisor`），不是 `floor(instanceIndex / divisor)`。
-  - SNORM→FP16：`GetPhysicalDeviceFormatProperties(2)` 当前无条件映射，`CreateImage` 仅在带 `COLOR_ATTACHMENT` 时映射（已知规范一致性缺口）。
+  - `VK_EXT/KHR_vertex_attribute_divisor`：按 Vulkan 规范为 `StepIndex = firstInstance + floor((instanceIndex - firstInstance) / divisor)`（即 `firstInstance + i / divisor`），不是 `floor(instanceIndex / divisor)`；已完整覆盖 `Draw[Indexed]IndirectCount` 与二级 CB `vkCmdExecuteCommands`。
+  - SNORM→FP16：`GetPhysicalDeviceFormatProperties(2)` 当前无条件映射，`CreateImage` 仅在带 `COLOR_ATTACHMENT` 时映射（可设 `M13_NO_SNORM_SUB=1` 关闭以进行纯规范一致性测试）。
+  - `vkCreateDevice` 特性校验：原厂驱动不校验不支持的特性位（导致传入 `VK_FALSE` 特性仍返回 `VK_SUCCESS`），包装层在 `m13_CreateDevice` 中经 `m13_validate_requested_features()` 按精确字段偏移校验核心与扩展 `*Features*` 结构体（避开 64 位奇数 `VkBool32` 结构体尾部 4 字节 padding），命中不支持特性直接返回 `VK_ERROR_FEATURE_NOT_PRESENT`。
+  - 原厂 `vkCmdBeginRendering` 与 `SUSPENDING`/`RESUMING`：原厂 `0x395760` 在 `RESUMING` 时跳过 preload/clear，导致 `SUSPENDING`+`RESUMING` 配合 `LOAD_OP_LOAD` 擦除非对齐 `renderArea` 的半块硬件 tile 为 0；此外组合 D/S 视图仅绑定单方面时丢弃未绑定平面；包装层在 `src/hvgr_workarounds.c` 将 `SUSPENDING`/`RESUMING` 拆分为独立常规 Pass（`STORE` + 屏障 + `LOAD`，`M13_NO_SUSPEND_SPLIT=1` 可关闭）并为未绑定 D/S 平面补 `LOAD+STORE`（只读布局 `STORE_OP_NONE`）。
   - 毕昇 `OpTypeStruct` 成员索引 `>= 256` 偏移丢失：对含 >256 成员的 `Block`/`BufferBlock` 结构体，毕昇丢弃 `member_idx >= 256` 的 `OpMemberDecorate Offset` 并退化为紧凑对齐（如 Iris/Complementary `iris_FrameUniforms` 295 成员整体漂移 -136..-172 字节）；包装层在 `vkCreateShaderModule` 中通过 `src/spv_struct_split.c` 透明拆分为 `<= 256` 成员的嵌套子结构体并重写 `OpAccessChain`（`M13_NO_SPV_STRUCT_SPLIT=1` 可关闭）。
   - 毕昇单层 `OpAccessChain` 解包导致 `OpAtomic*` 崩溃与遗漏 `OpInBoundsAccessChain (66)` 缺陷（Starling 等着色器根因）：① 毕昇前端在降低 `Uniform`/`Image`/`StorageBuffer` 指针的 `OpAtomic*` 时至多解包 1 层 `OpCopyObject` + 1 层 `OpAccessChain`/`OpInBoundsAccessChain`，将链式内层 `OpAccessChain` 的 `Base` 误当根 `OpVariable` 构造缺符号名 IR 节点，随后 CSE/GVN 递归哈希读取 `sym->name` 空指针触发 `SIGSEGV`；② 毕昇前端在 9+ 处路径仅判断 `opcode == 0x41`（`OpAccessChain`）而遗漏 `0x42`（`OpInBoundsAccessChain`），导致经 `OpInBoundsAccessChain` 的 `OpStore` 写入被静默丢弃；包装层在 `vkCreateShaderModule` 中先于 `spv_struct_split` 运行 `src/spv_ac_merge.c` 透明扁平化链式访问链、统一降级 `OpInBoundsAccessChain` → `OpAccessChain`（穿透中间 `OpCopyObject` 并传播 `NonUniform`，`M13_NO_SPV_AC_MERGE=1` 可关闭）。
   - 原厂 `vkCreateDescriptorSetLayout` / `vkGetDescriptorSetLayoutSupport` 空 `BindingFlags` 崩溃（Starling / Rust `wgpu`/`ash` 根因）：① 当 `BindingFlagsCreateInfo` 中 `bindingCount == 0` 且 `pBindingFlags` 非空（如 Rust `NonNull::dangling() = 0x4`）时，原厂分配 16 字节未初始化结构后早退且未清零 `out->pBindingFlags`，析构时对其调用 `pfnFree` 触发堆损坏 `SIGABRT`/`SIGSEGV`；② 当 `ci->bindingCount > 0` 而 `BindingFlagsCreateInfo::bindingCount == 0`（符合 VUID-03002）时，`add_binding` 仅判外层结构非空即直接索引 `out->pBindingFlags[i]` 必现 `SIGSEGV`；包装层在 `src/hvgr_workarounds.c` 的 `wa_sanitize_dsl_create_info()` 中无原地篡改地剔除空 `BindingFlags` 节点并清零 `bindingCount == 0` 时的悬空 `pBindings`（`M13_NO_DSL_FIX=1` 可关闭）。
