@@ -22,5 +22,7 @@ VkResult div_QueueSubmit2(VkQueue q, uint32_t count, const VkSubmitInfo2 *sis, V
 PFN_vkVoidFunction div_GetDeviceProcAddr(VkDevice dev, const char *name);
 void div_CmdDrawIndirect(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride);
 void div_CmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride);
+void div_CmdDrawIndirectCount(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset, VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride);
+void div_CmdDrawIndexedIndirectCount(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset, VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride);
 extern uint32_t g_m13_stats[24];
 void m13_stat_tick(void);

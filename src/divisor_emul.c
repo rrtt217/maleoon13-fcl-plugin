@@ -236,13 +236,14 @@ static bool ensure_div_pipeline(VkDevice dev, DevDiv *dd, uint32_t qf) {
     smci.codeSize = K_DIVISOR_SPV_BYTES; smci.pCode = kDivisorExpandSpv;
     if (r_csm(dev, &smci, NULL, &dd->mod) != VK_SUCCESS) { pthread_mutex_unlock(&dd->poolLock); return false; }
 
-    VkDescriptorSetLayoutBinding lbs[3] = {
+    VkDescriptorSetLayoutBinding lbs[4] = {
         { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
         { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
         { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
     };
     VkDescriptorSetLayoutCreateInfo slci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    slci.bindingCount = 3; slci.pBindings = lbs;
+    slci.bindingCount = 4; slci.pBindings = lbs;
     if (r_cdsl(dev, &slci, NULL, &dd->dsl) != VK_SUCCESS) { pthread_mutex_unlock(&dd->poolLock); return false; }
 
     VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 48 };
@@ -755,7 +756,7 @@ static VkDevice find_cb_device(VkCommandBuffer cb) {
     return dc ? dc->dev : VK_NULL_HANDLE;
 }
 
-static bool do_expansion_for_binding(VkDevice dev, DivCb *dc, DevDiv *dd, DivRule *rl, uint32_t srcWord0, uint32_t srcOffBytes, uint32_t expMode, VkBuffer indBuf, uint32_t indOffBytes, uint32_t indStrideWords, uint32_t drawCount, uint32_t firstInstance, uint32_t instanceCount, VkDeviceSize *outBindOff, VkBuffer *outBindBuf) {
+static bool do_expansion_for_binding(VkDevice dev, DivCb *dc, DevDiv *dd, DivRule *rl, uint32_t srcWord0, uint32_t srcOffBytes, uint32_t expMode, VkBuffer indBuf, uint32_t indOffBytes, uint32_t indStrideWords, uint32_t drawCount, VkBuffer cntBuf, uint32_t cntOffBytes, uint32_t firstInstance, uint32_t instanceCount, VkDeviceSize *outBindOff, VkBuffer *outBindBuf) {
     uint32_t strideWords = rl->stride / 4;
     bool isIndirect = (expMode != 0u);
     VkDeviceSize bytesNeeded;
@@ -763,7 +764,7 @@ static bool do_expansion_for_binding(VkDevice dev, DivCb *dc, DevDiv *dd, DivRul
         bytesNeeded = (VkDeviceSize)(firstInstance + instanceCount) * rl->stride;
         if (bytesNeeded < 4096) bytesNeeded = 4096;
     } else {
-        bytesNeeded = 64 * 1024; // per-slice budget; shader bounds-guards via maxDstElem
+        bytesNeeded = 128 * 1024; // per-slice budget; shader bounds-guards via maxDstElem
     }
     SliceRes sr = slice_for_draw(dev, dc, dd, bytesNeeded);
     if (!sr.buf) return false;
@@ -783,18 +784,20 @@ static bool do_expansion_for_binding(VkDevice dev, DivCb *dc, DevDiv *dd, DivRul
     VkDescriptorBufferInfo sbi = { dc->boundBufs[rl->binding], 0, VK_WHOLE_SIZE };
     VkDescriptorBufferInfo dbi = { sr.buf, 0, VK_WHOLE_SIZE };
     VkDescriptorBufferInfo ibi = { isIndirect ? indBuf : dc->boundBufs[rl->binding], 0, VK_WHOLE_SIZE };
-    VkWriteDescriptorSet wr[3] = {
+    VkDescriptorBufferInfo cbi = { (expMode >= 3u && cntBuf) ? cntBuf : dc->boundBufs[rl->binding], 0, VK_WHOLE_SIZE };
+    VkWriteDescriptorSet wr[4] = {
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, eset, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &sbi, NULL },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, eset, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &dbi, NULL },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, eset, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &ibi, NULL },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, eset, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &cbi, NULL },
     };
-    r_uds(dev, 3, wr, 0, NULL);
+    r_uds(dev, 4, wr, 0, NULL);
 
     uint32_t maxDstElem = (uint32_t)(bytesNeeded / rl->stride);
     uint32_t pc[12] = {
         srcOffBytes, (uint32_t)(sr.off & 0xffffffffu), strideWords, rl->divisor,
         firstInstance, instanceCount, indOffBytes, indStrideWords, drawCount, maxDstElem,
-        expMode, 0u
+        expMode, cntOffBytes
     };
     r_dcbds(dc->expCb, VK_PIPELINE_BIND_POINT_COMPUTE, dd->pl, 0, 1, &eset, 0, NULL);
     r_dcpc(dc->expCb, dd->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 48, pc);
@@ -872,7 +875,7 @@ static void record_direct_draw(VkCommandBuffer cb, uint32_t instanceCount, uint3
             uint32_t b = rl->binding;
             if (b >= 32 || !dc->boundBufs[b] || (rl->stride % 4) != 0) { __sync_fetch_and_add(&g_m13_stats[12], 1); continue; }
             VkBuffer bOut = VK_NULL_HANDLE; VkDeviceSize oOut = 0;
-            if (do_expansion_for_binding(dev, dc, dd, rl, 0, (uint32_t)(dc->boundOffs[b] & 0xffffffffu), 0, VK_NULL_HANDLE, 0, 0, 1, firstInstance, instanceCount, &oOut, &bOut)) {
+            if (do_expansion_for_binding(dev, dc, dd, rl, 0, (uint32_t)(dc->boundOffs[b] & 0xffffffffu), 0, VK_NULL_HANDLE, 0, 0, 1, VK_NULL_HANDLE, 0, firstInstance, instanceCount, &oOut, &bOut)) {
                 r_cbvb(cb, b, 1, &bOut, &oOut);
                 expandedAny = true;
                 origBindings[origBindCount] = b;
@@ -903,11 +906,14 @@ static void record_direct_draw(VkCommandBuffer cb, uint32_t instanceCount, uint3
     }
 }
 
-static void record_indirect_draw(VkCommandBuffer cb, VkBuffer indBuf, VkDeviceSize indOffset, uint32_t drawCount, uint32_t stride, bool indexed) {
+static void record_indirect_draw_ex(VkCommandBuffer cb, VkBuffer indBuf, VkDeviceSize indOffset,
+                                    VkBuffer cntBuf, VkDeviceSize cntOffset,
+                                    uint32_t drawCount, uint32_t stride, bool indexed, bool hasCount) {
     wa_prepare_draw(cb);
     if (__atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) == 0) {
         __sync_fetch_and_add(&g_m13_stats[indexed ? 9 : 8], 1);
-        wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);
+        if (hasCount) wa_emit_draw_indirect_count(cb, indBuf, indOffset, cntBuf, cntOffset, drawCount, stride, indexed);
+        else wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);
         return;
     }
     DivCb *dc = find_dcb(cb);
@@ -915,7 +921,8 @@ static void record_indirect_draw(VkCommandBuffer cb, VkBuffer indBuf, VkDeviceSi
     if (dev) load_dev_procs(dev);
     __sync_fetch_and_add(&g_m13_stats[indexed ? 9 : 8], 1);
     if (!dc) {
-        wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);
+        if (hasCount) wa_emit_draw_indirect_count(cb, indBuf, indOffset, cntBuf, cntOffset, drawCount, stride, indexed);
+        else wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);
         return;
     }
     DivRule rules[MAX_DIV_RULES];
@@ -923,16 +930,19 @@ static void record_indirect_draw(VkCommandBuffer cb, VkBuffer indBuf, VkDeviceSi
     bool hwDiv = false;
     int ruleCount = dc->curPipe ? copy_pipe_div_info(dc->curPipe, rules, &fallbackPipe, &hwDiv) : 0;
     if (ruleCount == 0 || (hwDiv && !fallbackPipe) || drawCount == 0 || (stride % 4 != 0)) {
-        wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);
+        if (hasCount) wa_emit_draw_indirect_count(cb, indBuf, indOffset, cntBuf, cntOffset, drawCount, stride, indexed);
+        else wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);
         return;
     }
     DevDiv *dd = get_ddev(dev, true);
     uint32_t qf = lookup_pool_qf(dev, dc->pool);
     if (!dd || !ensure_div_pipeline(dev, dd, qf) || !dd->pipe || !begin_exp_cb(dev, dc, dd)) {
-        wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);
+        if (hasCount) wa_emit_draw_indirect_count(cb, indBuf, indOffset, cntBuf, cntOffset, drawCount, stride, indexed);
+        else wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);
         return;
     }
 
+    uint32_t expMode = hasCount ? (indexed ? 4u : 3u) : (indexed ? 2u : 1u);
     uint32_t origBindings[MAX_DIV_RULES], origCount = 0;
     VkBuffer origBufs[MAX_DIV_RULES]; VkDeviceSize origOffs[MAX_DIV_RULES];
     bool expandedAny = false;
@@ -942,7 +952,11 @@ static void record_indirect_draw(VkCommandBuffer cb, VkBuffer indBuf, VkDeviceSi
         uint32_t b = rl->binding;
         if (b >= 32 || !dc->boundBufs[b] || (rl->stride % 4) != 0) { __sync_fetch_and_add(&g_m13_stats[12], 1); continue; }
         VkBuffer bOut = VK_NULL_HANDLE; VkDeviceSize oOut = 0;
-        if (do_expansion_for_binding(dev, dc, dd, rl, 0, (uint32_t)(dc->boundOffs[b] & 0xffffffffu), indexed ? 2u : 1u, indBuf, (uint32_t)(indOffset & 0xffffffffu), stride / 4, drawCount, 0, 0, &oOut, &bOut)) {
+        if (do_expansion_for_binding(dev, dc, dd, rl, 0, (uint32_t)(dc->boundOffs[b] & 0xffffffffu),
+                                     expMode, indBuf, (uint32_t)(indOffset & 0xffffffffu), stride / 4, drawCount,
+                                     hasCount ? cntBuf : VK_NULL_HANDLE,
+                                     hasCount ? (uint32_t)(cntOffset & 0xffffffffu) : 0u,
+                                     0, 0, &oOut, &bOut)) {
             r_cbvb(cb, b, 1, &bOut, &oOut);
             expandedAny = true;
             origBindings[origCount] = b;
@@ -960,7 +974,8 @@ static void record_indirect_draw(VkCommandBuffer cb, VkBuffer indBuf, VkDeviceSi
         __sync_fetch_and_add(&g_m13_stats[11], 1);
     }
 
-    wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);
+    if (hasCount) wa_emit_draw_indirect_count(cb, indBuf, indOffset, cntBuf, cntOffset, drawCount, stride, indexed);
+    else wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);
 
     for (uint32_t j = 0; j < origCount; j++) {
         r_cbvb(cb, origBindings[j], 1, &origBufs[j], &origOffs[j]);
@@ -977,10 +992,16 @@ void div_CmdDrawIndexed(VkCommandBuffer cb, uint32_t indexCount, uint32_t instan
     record_direct_draw(cb, instanceCount, firstInstance, true, indexCount, firstIndex, vertexOffset, 0, vertexOffset);
 }
 void div_CmdDrawIndirect(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride) {
-    record_indirect_draw(cb, buffer, offset, drawCount, stride, false);
+    record_indirect_draw_ex(cb, buffer, offset, VK_NULL_HANDLE, 0, drawCount, stride, false, false);
 }
 void div_CmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride) {
-    record_indirect_draw(cb, buffer, offset, drawCount, stride, true);
+    record_indirect_draw_ex(cb, buffer, offset, VK_NULL_HANDLE, 0, drawCount, stride, true, false);
+}
+void div_CmdDrawIndirectCount(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset, VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride) {
+    record_indirect_draw_ex(cb, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride, false, true);
+}
+void div_CmdDrawIndexedIndirectCount(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset, VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride) {
+    record_indirect_draw_ex(cb, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride, true, true);
 }
 
 void div_on_create_command_pool(VkDevice dev, VkCommandPool pool, uint32_t queueFamilyIndex) {
@@ -1272,6 +1293,16 @@ PFN_vkVoidFunction div_GetDeviceProcAddr(VkDevice dev, const char *name) {
     if (!strcmp(name, "vkCmdDrawIndexed")) return (PFN_vkVoidFunction)div_CmdDrawIndexed;
     if (!strcmp(name, "vkCmdDrawIndirect")) return (PFN_vkVoidFunction)div_CmdDrawIndirect;
     if (!strcmp(name, "vkCmdDrawIndexedIndirect")) return (PFN_vkVoidFunction)div_CmdDrawIndexedIndirect;
+    if (!strcmp(name, "vkCmdDrawIndirectCount") || !strcmp(name, "vkCmdDrawIndirectCountKHR")) {
+        if (g_gdpa && dev && (g_gdpa(dev, "vkCmdDrawIndirectCount") || g_gdpa(dev, "vkCmdDrawIndirectCountKHR")))
+            return (PFN_vkVoidFunction)div_CmdDrawIndirectCount;
+        return NULL;
+    }
+    if (!strcmp(name, "vkCmdDrawIndexedIndirectCount") || !strcmp(name, "vkCmdDrawIndexedIndirectCountKHR")) {
+        if (g_gdpa && dev && (g_gdpa(dev, "vkCmdDrawIndexedIndirectCount") || g_gdpa(dev, "vkCmdDrawIndexedIndirectCountKHR")))
+            return (PFN_vkVoidFunction)div_CmdDrawIndexedIndirectCount;
+        return NULL;
+    }
     if (!strcmp(name, "vkQueueSubmit")) return (PFN_vkVoidFunction)div_QueueSubmit;
     if (!strcmp(name, "vkQueueSubmit2") || !strcmp(name, "vkQueueSubmit2KHR")) return (PFN_vkVoidFunction)div_QueueSubmit2;
     return NULL;

@@ -3,6 +3,7 @@ layout(local_size_x = 64) in;
 layout(set=0, binding=0) readonly buffer SrcBuf { uint data[]; } src;
 layout(set=0, binding=1) buffer DstBuf { uint data[]; } dst;
 layout(set=0, binding=2) readonly buffer IndBuf { uint data[]; } ind;
+layout(set=0, binding=3) readonly buffer CntBuf { uint data[]; } cnt;
 // Push constants: 12 uint32 = 48 bytes
 layout(push_constant) uniform PC {
     uint srcByteOffset;
@@ -13,10 +14,10 @@ layout(push_constant) uniform PC {
     uint instanceCount;   // direct mode
     uint indByteOffset;   // byte offset of first indirect command in ind buffer
     uint indStrideWords;  // stride between indirect commands in uint32 words
-    uint drawCount;       // number of indirect commands (1 for direct mode)
+    uint drawCount;       // number of indirect commands (or maxDrawCount for indirectCount)
     uint maxDstElem;      // max destination element index allowed (slice guard)
-    uint mode;            // 0 = direct, 1 = drawIndirect, 2 = drawIndexedIndirect
-    uint pad0;
+    uint mode;            // 0 = direct, 1 = drawIndirect, 2 = drawIndexedIndirect, 3 = drawIndirectCount, 4 = drawIndexedIndirectCount
+    uint cntByteOffset;   // byte offset of draw count uint32 in cnt buffer (modes 3/4)
 } pc;
 
 void copy_elem(uint srcIdx, uint dstIdx) {
@@ -38,8 +39,9 @@ void main() {
             copy_elem(srcIdx, dstIdx);
         }
     } else {
-        uint firstInstWordOff = (pc.mode == 2u) ? 4u : 3u;
-        for (uint d = 0; d < pc.drawCount; d++) {
+        uint actualDraws = (pc.mode >= 3u) ? min(pc.drawCount, cnt.data[pc.cntByteOffset >> 2]) : pc.drawCount;
+        uint firstInstWordOff = (pc.mode == 2u || pc.mode == 4u) ? 4u : 3u;
+        for (uint d = 0; d < actualDraws; d++) {
             uint baseW = (pc.indByteOffset >> 2) + d * pc.indStrideWords;
             uint instCount = ind.data[baseW + 1u];
             uint firstInst = ind.data[baseW + firstInstWordOff];

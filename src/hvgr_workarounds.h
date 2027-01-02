@@ -90,6 +90,9 @@ void wa_prepare_draw(VkCommandBuffer cb);
 void wa_on_draw(VkCommandBuffer cb, bool nonEmpty);
 void wa_emit_draw_indirect(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset,
                            uint32_t drawCount, uint32_t stride, bool indexed);
+void wa_emit_draw_indirect_count(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset,
+                                 VkBuffer countBuffer, VkDeviceSize countBufferOffset,
+                                 uint32_t maxDrawCount, uint32_t stride, bool indexed);
 
 /* Deferred handle destruction support for lazy dynamic-stride pipeline specialization */
 bool wa_defer_destroy_shader_module(VkDevice dev, VkShaderModule mod);

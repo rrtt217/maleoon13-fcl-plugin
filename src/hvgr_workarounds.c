@@ -3265,28 +3265,39 @@ emit_raw:
     }
 }
 
+void wa_emit_draw_indirect_count(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset,
+                                 VkBuffer countBuffer, VkDeviceSize countBufferOffset,
+                                 uint32_t maxDrawCount, uint32_t stride, bool indexed) {
+    if (indexed ? !r_CmdDrawIndexedIndirectCount : !r_CmdDrawIndirectCount) {
+        VkDevice d = wa_any_dev();
+        if (d) wa_load_procs(d);
+    }
+    wa_on_draw(cb, maxDrawCount > 0);
+    if (indexed) {
+        if (r_CmdDrawIndexedIndirectCount) {
+            r_CmdDrawIndexedIndirectCount(cb, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+        }
+    } else {
+        if (r_CmdDrawIndirectCount) {
+            r_CmdDrawIndirectCount(cb, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+        }
+    }
+}
+
 static VKAPI_ATTR void VKAPI_CALL wa_CmdDrawIndirectCount(VkCommandBuffer cb, VkBuffer buffer,
                                                           VkDeviceSize offset, VkBuffer countBuffer,
                                                           VkDeviceSize countBufferOffset,
                                                           uint32_t maxDrawCount, uint32_t stride) {
-    if (!r_CmdDrawIndirectCount) { VkDevice d = wa_any_dev(); if (d) wa_load_procs(d); }
     wa_prepare_draw(cb);
-    wa_on_draw(cb, maxDrawCount > 0);
-    if (r_CmdDrawIndirectCount) {
-        r_CmdDrawIndirectCount(cb, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
-    }
+    wa_emit_draw_indirect_count(cb, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride, false);
 }
 
 static VKAPI_ATTR void VKAPI_CALL wa_CmdDrawIndexedIndirectCount(VkCommandBuffer cb, VkBuffer buffer,
                                                                  VkDeviceSize offset, VkBuffer countBuffer,
                                                                  VkDeviceSize countBufferOffset,
                                                                  uint32_t maxDrawCount, uint32_t stride) {
-    if (!r_CmdDrawIndexedIndirectCount) { VkDevice d = wa_any_dev(); if (d) wa_load_procs(d); }
     wa_prepare_draw(cb);
-    wa_on_draw(cb, maxDrawCount > 0);
-    if (r_CmdDrawIndexedIndirectCount) {
-        r_CmdDrawIndexedIndirectCount(cb, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
-    }
+    wa_emit_draw_indirect_count(cb, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride, true);
 }
 
 static VKAPI_ATTR void VKAPI_CALL wa_CmdClearAttachments(VkCommandBuffer cb, uint32_t attachmentCount,

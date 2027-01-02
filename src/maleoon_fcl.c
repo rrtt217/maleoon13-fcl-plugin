@@ -1429,6 +1429,7 @@ static const UnlockedExt kUnlockedExts[] = {
     { "VK_KHR_maintenance4", 2 },
     { "VK_KHR_push_descriptor", 2 },
     { "VK_EXT_vertex_attribute_divisor", 3 },
+    { "VK_KHR_vertex_attribute_divisor", 1 },
     { "VK_EXT_extended_dynamic_state", 1 },
     { "VK_EXT_extended_dynamic_state2", 1 },
     { "VK_EXT_private_data", 1 },
@@ -1496,6 +1497,10 @@ static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceProperties2(VkPhysicalDev
             ((VkPhysicalDevicePushDescriptorPropertiesKHR*)b)->maxPushDescriptors = 64;
         } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT) {
             ((VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT*)b)->maxVertexAttribDivisor = 128;
+        } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR) {
+            VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR *dpk = (VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR*)b;
+            dpk->maxVertexAttribDivisor = 128;
+            dpk->supportsNonZeroFirstInstance = VK_TRUE;
         } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES) {
             VkPhysicalDeviceVulkan13Properties *p13 = (VkPhysicalDeviceVulkan13Properties*)b;
             // Vendor leaves Vulkan13Properties::maxBufferSize untouched (fails when caller pre-fills with 0xFF)

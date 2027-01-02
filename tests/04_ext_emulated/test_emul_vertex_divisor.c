@@ -5,6 +5,14 @@ int main(void) {
     M13Ctx ctx;
     if (m13_init_inst(&ctx, "emul_div", VK_API_VERSION_1_2, 0, NULL) != 0) return 1;
     if (!m13_has_ext(&ctx, "VK_EXT_vertex_attribute_divisor")) { m13_fail(&ctx, "ext missing"); return 1; }
+    if (!m13_has_ext(&ctx, "VK_KHR_vertex_attribute_divisor")) { m13_fail(&ctx, "khr ext missing"); return 1; }
+
+    VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR dpk = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR };
+    VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dpk };
+    ctx.vkGetPhysicalDeviceProperties2(ctx.pd, &props2);
+    if (dpk.maxVertexAttribDivisor < 128 || !dpk.supportsNonZeroFirstInstance) {
+        m13_fail(&ctx, "khr divisor props missing"); return 1;
+    }
 
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT df = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT };
     VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &df };
@@ -35,6 +43,8 @@ int main(void) {
     M13_DP(&ctx, PFN_vkCmdDrawIndexed, vkCmdDrawIndexed);
     M13_DP(&ctx, PFN_vkCmdDrawIndirect, vkCmdDrawIndirect);
     M13_DP(&ctx, PFN_vkCmdDrawIndexedIndirect, vkCmdDrawIndexedIndirect);
+    M13_DP(&ctx, PFN_vkCmdDrawIndirectCount, vkCmdDrawIndirectCount);
+    M13_DP(&ctx, PFN_vkCmdDrawIndexedIndirectCount, vkCmdDrawIndexedIndirectCount);
     M13_DP(&ctx, PFN_vkCmdPipelineBarrier, vkCmdPipelineBarrier);
     M13_DP(&ctx, PFN_vkCmdCopyImageToBuffer, vkCmdCopyImageToBuffer);
     M13_DP(&ctx, PFN_vkResetCommandPool, vkResetCommandPool);
@@ -234,6 +244,31 @@ int main(void) {
     m13_submit_wait(&ctx);
     if (!(pTL[0]==255&&pTL[1]==0&&pTL[2]==0 && pTM[0]==0&&pTM[1]==255&&pTM[2]==0 && pBR[0]==0&&pBR[1]==0&&pBR[2]==0)) {
         m13_fail(&ctx, "divisor=0 (firstInst=0 & firstInst=1)");
+    }
+
+    /* Part F: DrawIndirectCount + DrawIndexedIndirectCount with dual(2,3) and firstInstance > 0 */
+    VkBuffer cntB; VkDeviceMemory mcntB; uint32_t *pcnt;
+    m13_mk_host_buf(&ctx, 64, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, &cntB, &mcntB, (void **)&pcnt);
+    /* Direct indirect cmd at offset 0: vertexCount=6, instanceCount=4, firstVertex=0, firstInstance=1
+     *   -> off(div2): inst 1,2->off[1]=TM, inst 3,4->off[2]=BR; col(div3): inst 1,2,3->col[1]=green, inst 4->col[2]=blue
+     * Indexed indirect cmd at offset 64: indexCount=6, instanceCount=1, firstIndex=0, vertexOffset=0, firstInstance=3
+     *   -> off(div2): off[3]=BL, col(div3): col[3]=cyan */
+    pindM[0]=6; pindM[1]=4; pindM[2]=0; pindM[3]=1;
+    pindM[4]=6; pindM[5]=1; pindM[6]=0; pindM[7]=0; /* slot 1 must be skipped since countBuffer==1 */
+    pindM[16]=6; pindM[17]=1; pindM[18]=0; pindM[19]=0; pindM[20]=3;
+    pindM[21]=6; pindM[22]=1; pindM[23]=0; pindM[24]=0; pindM[25]=0; /* slot 1 must be skipped */
+    pcnt[0] = 1;
+    m13_begin_cb(&ctx);
+    vkCmdBeginRenderPass(ctx.cb,&(VkRenderPassBeginInfo){VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,NULL,rp,fb,{{0,0},{64,64}},1,&cv},VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindVertexBuffers(ctx.cb,0,3,bsM,osM); vkCmdBindIndexBuffer(ctx.cb,idxM,0,VK_INDEX_TYPE_UINT32);
+    vkCmdBindPipeline(ctx.cb,VK_PIPELINE_BIND_POINT_GRAPHICS,pDual);
+    vkCmdDrawIndirectCount(ctx.cb, indM, 0, cntB, 0, 2, 16);
+    vkCmdDrawIndexedIndirectCount(ctx.cb, indM, 64, cntB, 0, 2, 20);
+    vkCmdEndRenderPass(ctx.cb);
+    vkCmdCopyImageToBuffer(ctx.cb,rt,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,rb,1,&bic);
+    m13_submit_wait(&ctx);
+    if (!(pTM[0]==0&&pTM[1]==255&&pTM[2]==0 && pBR[0]==0&&pBR[1]==0&&pBR[2]==255 && pBL[0]==0&&pBL[1]==255&&pBL[2]==255 && pTL[0]==0&&pTL[1]==0&&pTL[2]==0)) {
+        m13_fail(&ctx, "draw[Indexed]IndirectCount dual(2,3) firstInstance>0");
     }
 
     vkDestroyPipeline(ctx.dev, pDual, NULL);
