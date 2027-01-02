@@ -220,8 +220,124 @@ typedef struct PushTemplateRec {
 typedef struct DevState {
     VkDevice dev;
     PushPoolNode *pools;
+    uint64_t enabledExtMask;
     struct DevState *next;
 } DevState;
+
+enum {
+    M13_EXT_PUSH_DESCRIPTOR          = (1ULL << 0),
+    M13_EXT_DESC_UPDATE_TEMPLATE     = (1ULL << 1),
+    M13_EXT_DYNAMIC_RENDERING        = (1ULL << 2),
+    M13_EXT_COPY_COMMANDS2           = (1ULL << 3),
+    M13_EXT_MAINTENANCE4             = (1ULL << 4),
+    M13_EXT_SYNCHRONIZATION2         = (1ULL << 5),
+    M13_EXT_EXTENDED_DYNAMIC_STATE   = (1ULL << 6),
+    M13_EXT_EXTENDED_DYNAMIC_STATE2  = (1ULL << 7),
+    M13_EXT_PRIVATE_DATA             = (1ULL << 8),
+    M13_EXT_BIND_MEMORY2             = (1ULL << 9),
+    M13_EXT_CREATE_RENDERPASS2       = (1ULL << 10),
+    M13_EXT_MAINTENANCE3             = (1ULL << 11),
+    M13_EXT_DRAW_INDIRECT_COUNT      = (1ULL << 12),
+    M13_EXT_BUFFER_DEVICE_ADDR_KHR   = (1ULL << 13),
+    M13_EXT_BUFFER_DEVICE_ADDR_EXT   = (1ULL << 14),
+};
+
+static uint64_t m13_ext_name_bit(const char *n) {
+    if (!n) return 0;
+    if (!strcmp(n, "VK_KHR_push_descriptor")) return M13_EXT_PUSH_DESCRIPTOR;
+    if (!strcmp(n, "VK_KHR_descriptor_update_template")) return M13_EXT_DESC_UPDATE_TEMPLATE;
+    if (!strcmp(n, "VK_KHR_dynamic_rendering")) return M13_EXT_DYNAMIC_RENDERING;
+    if (!strcmp(n, "VK_KHR_copy_commands2")) return M13_EXT_COPY_COMMANDS2;
+    if (!strcmp(n, "VK_KHR_maintenance4")) return M13_EXT_MAINTENANCE4;
+    if (!strcmp(n, "VK_KHR_synchronization2")) return M13_EXT_SYNCHRONIZATION2;
+    if (!strcmp(n, "VK_EXT_extended_dynamic_state")) return M13_EXT_EXTENDED_DYNAMIC_STATE;
+    if (!strcmp(n, "VK_EXT_extended_dynamic_state2")) return M13_EXT_EXTENDED_DYNAMIC_STATE2;
+    if (!strcmp(n, "VK_EXT_private_data")) return M13_EXT_PRIVATE_DATA;
+    if (!strcmp(n, "VK_KHR_bind_memory2")) return M13_EXT_BIND_MEMORY2;
+    if (!strcmp(n, "VK_KHR_create_renderpass2")) return M13_EXT_CREATE_RENDERPASS2;
+    if (!strcmp(n, "VK_KHR_maintenance3")) return M13_EXT_MAINTENANCE3;
+    if (!strcmp(n, "VK_KHR_draw_indirect_count")) return M13_EXT_DRAW_INDIRECT_COUNT;
+    if (!strcmp(n, "VK_KHR_buffer_device_address")) return M13_EXT_BUFFER_DEVICE_ADDR_KHR;
+    if (!strcmp(n, "VK_EXT_buffer_device_address")) return M13_EXT_BUFFER_DEVICE_ADDR_EXT;
+    return 0;
+}
+
+static uint64_t m13_cmd_required_ext_bit(const char *name) {
+    if (!name) return 0;
+    if (!strcmp(name, "vkCmdPushDescriptorSetKHR") ||
+        !strcmp(name, "vkCmdPushDescriptorSetWithTemplateKHR") ||
+        !strcmp(name, "vkCmdPushDescriptorSetWithTemplate"))
+        return M13_EXT_PUSH_DESCRIPTOR;
+    if (!strcmp(name, "vkCreateDescriptorUpdateTemplateKHR") ||
+        !strcmp(name, "vkDestroyDescriptorUpdateTemplateKHR") ||
+        !strcmp(name, "vkUpdateDescriptorSetWithTemplateKHR"))
+        return M13_EXT_DESC_UPDATE_TEMPLATE;
+    if (!strcmp(name, "vkCmdBeginRenderingKHR") || !strcmp(name, "vkCmdEndRenderingKHR"))
+        return M13_EXT_DYNAMIC_RENDERING;
+    if (!strcmp(name, "vkCmdCopyBuffer2KHR") || !strcmp(name, "vkCmdCopyImage2KHR") ||
+        !strcmp(name, "vkCmdCopyBufferToImage2KHR") || !strcmp(name, "vkCmdCopyImageToBuffer2KHR") ||
+        !strcmp(name, "vkCmdBlitImage2KHR") || !strcmp(name, "vkCmdResolveImage2KHR"))
+        return M13_EXT_COPY_COMMANDS2;
+    if (!strcmp(name, "vkGetDeviceBufferMemoryRequirementsKHR") ||
+        !strcmp(name, "vkGetDeviceImageMemoryRequirementsKHR") ||
+        !strcmp(name, "vkGetDeviceImageSparseMemoryRequirementsKHR"))
+        return M13_EXT_MAINTENANCE4;
+    if (!strcmp(name, "vkCmdPipelineBarrier2KHR") || !strcmp(name, "vkCmdSetEvent2KHR") ||
+        !strcmp(name, "vkCmdResetEvent2KHR") || !strcmp(name, "vkCmdWaitEvents2KHR") ||
+        !strcmp(name, "vkCmdWriteTimestamp2KHR") || !strcmp(name, "vkQueueSubmit2KHR"))
+        return M13_EXT_SYNCHRONIZATION2;
+    if (!strcmp(name, "vkCmdSetCullModeEXT") || !strcmp(name, "vkCmdSetFrontFaceEXT") ||
+        !strcmp(name, "vkCmdSetPrimitiveTopologyEXT") || !strcmp(name, "vkCmdSetViewportWithCountEXT") ||
+        !strcmp(name, "vkCmdSetScissorWithCountEXT") || !strcmp(name, "vkCmdBindVertexBuffers2EXT") ||
+        !strcmp(name, "vkCmdSetDepthTestEnableEXT") || !strcmp(name, "vkCmdSetDepthWriteEnableEXT") ||
+        !strcmp(name, "vkCmdSetDepthCompareOpEXT") || !strcmp(name, "vkCmdSetDepthBoundsTestEnableEXT") ||
+        !strcmp(name, "vkCmdSetStencilTestEnableEXT") || !strcmp(name, "vkCmdSetStencilOpEXT"))
+        return M13_EXT_EXTENDED_DYNAMIC_STATE;
+    if (!strcmp(name, "vkCmdSetRasterizerDiscardEnableEXT") ||
+        !strcmp(name, "vkCmdSetDepthBiasEnableEXT") ||
+        !strcmp(name, "vkCmdSetPrimitiveRestartEnableEXT") ||
+        !strcmp(name, "vkCmdSetLogicOpEXT") ||
+        !strcmp(name, "vkCmdSetPatchControlPointsEXT"))
+        return M13_EXT_EXTENDED_DYNAMIC_STATE2;
+    if (!strcmp(name, "vkCreatePrivateDataSlotEXT") || !strcmp(name, "vkDestroyPrivateDataSlotEXT") ||
+        !strcmp(name, "vkSetPrivateDataEXT") || !strcmp(name, "vkGetPrivateDataEXT"))
+        return M13_EXT_PRIVATE_DATA;
+    if (!strcmp(name, "vkBindBufferMemory2KHR") || !strcmp(name, "vkBindImageMemory2KHR"))
+        return M13_EXT_BIND_MEMORY2;
+    if (!strcmp(name, "vkCreateRenderPass2KHR") || !strcmp(name, "vkCmdBeginRenderPass2KHR") ||
+        !strcmp(name, "vkCmdNextSubpass2KHR") || !strcmp(name, "vkCmdEndRenderPass2KHR"))
+        return M13_EXT_CREATE_RENDERPASS2;
+    if (!strcmp(name, "vkGetDescriptorSetLayoutSupportKHR"))
+        return M13_EXT_MAINTENANCE3;
+    if (!strcmp(name, "vkCmdDrawIndirectCountKHR") || !strcmp(name, "vkCmdDrawIndexedIndirectCountKHR"))
+        return M13_EXT_DRAW_INDIRECT_COUNT;
+    if (!strcmp(name, "vkGetBufferDeviceAddressKHR") ||
+        !strcmp(name, "vkGetBufferOpaqueCaptureAddressKHR") ||
+        !strcmp(name, "vkGetDeviceMemoryOpaqueCaptureAddressKHR"))
+        return M13_EXT_BUFFER_DEVICE_ADDR_KHR;
+    if (!strcmp(name, "vkGetBufferDeviceAddressEXT"))
+        return M13_EXT_BUFFER_DEVICE_ADDR_EXT;
+    return 0;
+}
+
+static DevState *get_dev_state(VkDevice dev, bool create);
+
+static bool m13_dev_has_ext(VkDevice dev, uint64_t bit) {
+    if (!dev || !bit) return false;
+    pthread_mutex_lock(&g_lock);
+    DevState *ds = get_dev_state(dev, false);
+    bool ok = (ds != NULL) && ((ds->enabledExtMask & bit) != 0);
+    pthread_mutex_unlock(&g_lock);
+    return ok;
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_CmdSetLogicOpEXT(VkCommandBuffer cb, VkLogicOp logicOp) {
+    (void)cb; (void)logicOp;
+}
+
+static VKAPI_ATTR void VKAPI_CALL m13_CmdSetPatchControlPointsEXT(VkCommandBuffer cb, uint32_t patchControlPoints) {
+    (void)cb; (void)patchControlPoints;
+}
 
 #define M13_BUCKETS 256u
 static inline uint32_t m13_bucket(uint64_t h) {
@@ -456,6 +572,7 @@ static VKAPI_ATTR void VKAPI_CALL m13_DestroyPipelineLayout(VkDevice dev, VkPipe
         pp = &(*pp)->next;
     }
     pthread_mutex_unlock(&g_lock);
+    if (pl && wa_defer_destroy_pipeline_layout(dev, pl)) return;
     if (real_DestroyPipelineLayout) real_DestroyPipelineLayout(dev, pl, a);
 }
 
@@ -955,7 +1072,15 @@ static VKAPI_ATTR void VKAPI_CALL m13_DestroyDevice(VkDevice dev, const VkAlloca
 }
 
 // --- Transparent SNORM render-target -> FP16 substitution (Maleoon lacks SNORM COLOR_ATTACHMENT) ---
+static int g_noSnormSub = -1;
 VkFormat m13_subst_vk_format(VkFormat f) {
+    int off = __atomic_load_n(&g_noSnormSub, __ATOMIC_RELAXED);
+    if (off < 0) {
+        const char *e = getenv("M13_NO_SNORM_SUB");
+        off = (e && e[0] == '1') ? 1 : 0;
+        __atomic_store_n(&g_noSnormSub, off, __ATOMIC_RELAXED);
+    }
+    if (off) return f;
     switch (f) {
         case VK_FORMAT_R8_SNORM:
         case VK_FORMAT_R16_SNORM: return VK_FORMAT_R16_SFLOAT;
@@ -1021,14 +1146,100 @@ static void cleanup_sub_images_for_device(VkDevice dev) {
     pthread_mutex_unlock(&g_fmtLock);
 }
 
+static bool m13_is_extended_storage_format(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_R8G8B8A8_SNORM:
+        case VK_FORMAT_R8G8B8A8_UINT:
+        case VK_FORMAT_R8G8B8A8_SINT:
+        case VK_FORMAT_R32_UINT:
+        case VK_FORMAT_R32_SINT:
+        case VK_FORMAT_R32_SFLOAT:
+        case VK_FORMAT_R32G32_UINT:
+        case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32_SFLOAT:
+        case VK_FORMAT_R32G32B32A32_UINT:
+        case VK_FORMAT_R32G32B32A32_SINT:
+        case VK_FORMAT_R32G32B32A32_SFLOAT:
+        case VK_FORMAT_R16G16B16A16_UINT:
+        case VK_FORMAT_R16G16B16A16_SINT:
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+        case VK_FORMAT_R16G16_SFLOAT:
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+        case VK_FORMAT_R16_SFLOAT:
+        case VK_FORMAT_R16G16B16A16_UNORM:
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_R16G16_UNORM:
+        case VK_FORMAT_R8G8_UNORM:
+        case VK_FORMAT_R16_UNORM:
+        case VK_FORMAT_R8_UNORM:
+        case VK_FORMAT_R16G16B16A16_SNORM:
+        case VK_FORMAT_R16G16_SNORM:
+        case VK_FORMAT_R8G8_SNORM:
+        case VK_FORMAT_R16_SNORM:
+        case VK_FORMAT_R8_SNORM:
+        case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R16_SINT:
+        case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+        case VK_FORMAT_R16G16_UINT:
+        case VK_FORMAT_R8G8_UINT:
+        case VK_FORMAT_R16_UINT:
+        case VK_FORMAT_R8_UINT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool m13_is_depth_format(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_D16_UNORM:
+        case VK_FORMAT_X8_D24_UNORM_PACK32:
+        case VK_FORMAT_D32_SFLOAT:
+        case VK_FORMAT_D16_UNORM_S8_UINT:
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceFormatProperties(VkPhysicalDevice pd, VkFormat format, VkFormatProperties *pProps) {
     PFN_vkGetPhysicalDeviceFormatProperties fn = (PFN_vkGetPhysicalDeviceFormatProperties)real_gipa((VkInstance)g_real_inst, "vkGetPhysicalDeviceFormatProperties");
     fn(pd, m13_subst_vk_format(format), pProps);
 }
 static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice pd, VkFormat format, VkFormatProperties2 *p) {
     PFN_vkGetPhysicalDeviceFormatProperties2 fn = (PFN_vkGetPhysicalDeviceFormatProperties2)real_gipa((VkInstance)g_real_inst, "vkGetPhysicalDeviceFormatProperties2");
-    if (fn) fn(pd, m13_subst_vk_format(format), p);
+    VkFormat qf = m13_subst_vk_format(format);
+    if (fn) fn(pd, qf, p);
     else m13_GetPhysicalDeviceFormatProperties(pd, format, &p->formatProperties);
+    if (!p) return;
+    /* Vendor sets STORAGE_READ/WRITE_WITHOUT_FORMAT on optimal/buffer but omits them on linearTilingFeatures
+     * (even though shaderStorageImageRead/WriteWithoutFormat are both VK_TRUE), and omits
+     * SAMPLED_IMAGE_DEPTH_COMPARISON_BIT on several sampled depth formats. */
+    for (VkBaseOutStructure *b = (VkBaseOutStructure *)p->pNext; b; b = b->pNext) {
+        if (b->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3) {
+            VkFormatProperties3 *fp3 = (VkFormatProperties3 *)b;
+            if (m13_is_extended_storage_format(format)) {
+                const VkFormatFeatureFlags2 rwBits =
+                    VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+                    VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+                if (fp3->linearTilingFeatures & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)
+                    fp3->linearTilingFeatures |= rwBits;
+                if (fp3->optimalTilingFeatures & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)
+                    fp3->optimalTilingFeatures |= rwBits;
+            }
+            if (m13_is_depth_format(format)) {
+                if (fp3->linearTilingFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT)
+                    fp3->linearTilingFeatures |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
+                if (fp3->optimalTilingFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT)
+                    fp3->optimalTilingFeatures |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
+            }
+        }
+    }
 }
 static VKAPI_ATTR VkResult VKAPI_CALL m13_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice pd, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties *pOut) {
     PFN_vkGetPhysicalDeviceImageFormatProperties fn = (PFN_vkGetPhysicalDeviceImageFormatProperties)real_gipa((VkInstance)g_real_inst, "vkGetPhysicalDeviceImageFormatProperties");
@@ -1282,17 +1493,16 @@ static VKAPI_ATTR void VKAPI_CALL m13_GetPhysicalDeviceProperties2(VkPhysicalDev
             ((VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT*)b)->maxVertexAttribDivisor = 128;
         } else if (b->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES) {
             VkPhysicalDeviceVulkan13Properties *p13 = (VkPhysicalDeviceVulkan13Properties*)b;
-            // Vendor fills Maintenance4Properties::maxBufferSize but leaves Vulkan13Properties::maxBufferSize == 0
-            if (p13->maxBufferSize == 0 && fn) {
+            // Vendor leaves Vulkan13Properties::maxBufferSize untouched (fails when caller pre-fills with 0xFF)
+            if (fn) {
                 VkPhysicalDeviceMaintenance4Properties pm4 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES };
                 VkPhysicalDeviceProperties2 tmp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pm4 };
                 fn(pd, &tmp);
                 p13->maxBufferSize = pm4.maxBufferSize ? pm4.maxBufferSize : 4294901760ULL;
-            }
-            if (p13->requiredSubgroupSizeStages == 0 && fn) {
+
                 VkPhysicalDeviceSubgroupSizeControlProperties pssc = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES };
-                VkPhysicalDeviceProperties2 tmp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pssc };
-                fn(pd, &tmp);
+                VkPhysicalDeviceProperties2 tmp2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pssc };
+                fn(pd, &tmp2);
                 if (pssc.minSubgroupSize) p13->minSubgroupSize = pssc.minSubgroupSize;
                 if (pssc.maxSubgroupSize) p13->maxSubgroupSize = pssc.maxSubgroupSize;
                 if (pssc.maxComputeWorkgroupSubgroups) p13->maxComputeWorkgroupSubgroups = pssc.maxComputeWorkgroupSubgroups;
@@ -1535,6 +1745,7 @@ static VKAPI_ATTR void VKAPI_CALL m13_DestroyShaderModule(VkDevice dev, VkShader
         pp = &(*pp)->next;
     }
     pthread_mutex_unlock(&g_modLock);
+    if (mod && wa_defer_destroy_shader_module(dev, mod)) return;
     if (real_DestroyShaderModule) real_DestroyShaderModule(dev, mod, a);
 }
 
@@ -1805,10 +2016,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDevice(VkPhysicalDevice pd, cons
     VkDeviceCreateInfo local = *ci;
     const char **exts = (const char**)malloc(sizeof(const char*) * (ci->enabledExtensionCount + 1));
     uint32_t ec = 0;
+    uint64_t enabledExtMask = 0;
     bool wantDyn = false, wantM4 = false;
     for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
         const char *n = ci->ppEnabledExtensionNames[i];
         if (!n) continue;
+        enabledExtMask |= m13_ext_name_bit(n);
         if (is_unlocked_ext(n)) {
             if (!strcmp(n, "VK_KHR_dynamic_rendering")) wantDyn = true;
             if (!strcmp(n, "VK_KHR_maintenance4")) wantM4 = true;
@@ -1910,7 +2123,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDevice(VkPhysicalDevice pd, cons
         if (real_gdpa) wa_init(real_gdpa, *out);
         if (!g_first_dev) g_first_dev = *out;
         pthread_mutex_lock(&g_lock);
-        get_dev_state(*out, true);
+        DevState *ds = get_dev_state(*out, true);
+        if (ds) ds->enabledExtMask = enabledExtMask;
         pthread_mutex_unlock(&g_lock);
         m13_enable_huawei_shader_cache(*out);
         m13_async_present_ensure_window();
@@ -2010,6 +2224,15 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetDeviceProcAddr(VkDevice d
     if (!name) return NULL;
     ensure_loaded();
     if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)m13_GetDeviceProcAddr;
+
+    /* Per Vulkan spec, device commands belonging to an extension must return NULL unless that extension
+     * was explicitly enabled on this VkDevice (unsuffixed core 1.0-1.3 commands remain available). */
+    uint64_t reqExt = m13_cmd_required_ext_bit(name);
+    if (reqExt != 0) {
+        if (!m13_dev_has_ext(dev, reqExt)) return NULL;
+        if (!strcmp(name, "vkCmdSetLogicOpEXT")) return (PFN_vkVoidFunction)m13_CmdSetLogicOpEXT;
+        if (!strcmp(name, "vkCmdSetPatchControlPointsEXT")) return (PFN_vkVoidFunction)m13_CmdSetPatchControlPointsEXT;
+    }
     if (!strcmp(name, "vkCreateDescriptorSetLayout")) return (PFN_vkVoidFunction)m13_CreateDescriptorSetLayout;
     if (!strcmp(name, "vkDestroyDescriptorSetLayout")) return (PFN_vkVoidFunction)m13_DestroyDescriptorSetLayout;
     if (!strcmp(name, "vkCreateDescriptorUpdateTemplate") || !strcmp(name, "vkCreateDescriptorUpdateTemplateKHR")) return (PFN_vkVoidFunction)m13_CreateDescriptorUpdateTemplate;

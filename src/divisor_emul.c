@@ -698,7 +698,6 @@ void div_DestroyPipeline(VkDevice dev, VkPipeline p, const VkAllocationCallbacks
 }
 
 void div_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
-    wa_on_bind_pipeline(cb, bp, p);
     if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS && __atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) > 0) {
         DivCb *dc = find_dcb(cb);
         if (dc) dc->curPipe = p;
@@ -709,6 +708,7 @@ void div_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline 
         if (dev) load_dev_procs(dev);
     }
     if (r_cbp) r_cbp(cb, bp, p);
+    wa_on_bind_pipeline(cb, bp, p);
 }
 
 void div_on_bind_vertex_buffers(VkCommandBuffer cb, uint32_t first, uint32_t count, const VkBuffer *bufs, const VkDeviceSize *offs) {
@@ -832,6 +832,7 @@ static bool begin_exp_cb(VkDevice dev, DivCb *dc, DevDiv *dd) {
 }
 
 static void record_direct_draw(VkCommandBuffer cb, uint32_t instanceCount, uint32_t firstInstance, bool indexed, uint32_t indexCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t vertexCount, uint32_t firstVertex) {
+    wa_prepare_draw(cb);
     wa_on_draw(cb, (indexed ? indexCount : vertexCount) > 0 && instanceCount > 0);
     if (__atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) == 0 && r_cd && r_cdi) {
         __sync_fetch_and_add(&g_m13_stats[indexed ? 7 : 6], 1);
@@ -903,6 +904,7 @@ static void record_direct_draw(VkCommandBuffer cb, uint32_t instanceCount, uint3
 }
 
 static void record_indirect_draw(VkCommandBuffer cb, VkBuffer indBuf, VkDeviceSize indOffset, uint32_t drawCount, uint32_t stride, bool indexed) {
+    wa_prepare_draw(cb);
     if (__atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) == 0) {
         __sync_fetch_and_add(&g_m13_stats[indexed ? 9 : 8], 1);
         wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);

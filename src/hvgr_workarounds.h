@@ -17,12 +17,22 @@
  *          calls (KB-sized allocations, skipping 0-count slots), with per-draw
  *          split fallback for GPU-written indirect buffers / simultaneous CBs.
  *   Bug 4: vkCmdBindVertexBuffers2[EXT] dereferences NULL pStrides (SIGSEGV), wipes
- *          all 16 dynamic stride slots on partial updates, and ignores VK_WHOLE_SIZE.
+ *          all 16 dynamic stride slots on partial updates, ignores VK_WHOLE_SIZE,
+ *          and emits identical strides[attr2bind[i]] to both Position Shader (0x5280)
+ *          and Varying Shader (0x6280) HW attribute slots even when TBDR split
+ *          assigns different attributes to slot i (fixed via lazy static-stride
+ *          pipeline specialization for >=2-binding dynamic-stride pipelines;
+ *          M13_NO_DYN_STRIDE_FIX=1 disables). Also restores static scissor/viewport
+ *          when vkCmdBindPipeline re-binds the same pipeline (vendor early-returns
+ *          at 0xe86c4).
  *   Bug 5: vkCmdBeginRendering ignores pStencilAttachment->clearValue.stencil /
  *          resolveMode when pDepthAttachment != NULL, and drops stencil when
  *          pDepthAttachment->imageView == VK_NULL_HANDLE.
  *   Bug 6: vkCmdWaitEvents2 drops image barriers 0..N-2, omits srcStageMask for
- *          memory/buffer barriers, and skips wait when dstStageMask == 0.
+ *          memory/buffer barriers, and skips wait when dstStageMask == 0; vendor
+ *          event wait (0x388e9c) also skips waiting if SetEvent2 (tag 2) is paired
+ *          with v1 WaitEvents (tag 1), so SetEvent2/ResetEvent2 are translated to
+ *          v1 SetEvent/ResetEvent alongside WaitEvents2.
  *   Bug 7: vkCmdPipelineBarrier2 drops image barrier access/QFOT/subresource fields
  *          and ignores 64-bit AccessFlags2 bits; vkCmdPipelineBarrier early-returns
  *          on VK_PIPELINE_STAGE_NONE (0).
@@ -64,8 +74,13 @@ void wa_on_destroy_device(VkDevice dev);
 void wa_on_bind_pipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline pipe);
 void wa_on_bind_vertex_buffers(VkCommandBuffer cb, uint32_t first, uint32_t count,
                                const VkBuffer *bufs, const VkDeviceSize *offs);
+void wa_prepare_draw(VkCommandBuffer cb);
 void wa_on_draw(VkCommandBuffer cb, bool nonEmpty);
 void wa_emit_draw_indirect(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset,
                            uint32_t drawCount, uint32_t stride, bool indexed);
+
+/* Deferred handle destruction support for lazy dynamic-stride pipeline specialization */
+bool wa_defer_destroy_shader_module(VkDevice dev, VkShaderModule mod);
+bool wa_defer_destroy_pipeline_layout(VkDevice dev, VkPipelineLayout pl);
 
 extern uint32_t g_m13_stats[24];

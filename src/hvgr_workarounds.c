@@ -9,6 +9,7 @@
 #include <vulkan/vulkan.h>
 #include "hvgr_workarounds.h"
 #include "divisor_emul.h"
+#include "fmt_sub.h"
 
 #define WA_BUCKETS 256u
 #define WA_MAX_VB_SLOTS 16u
@@ -69,12 +70,25 @@ static volatile uint32_t g_waRiskRpCount = 0;       /* RenderPasses with >= 1 su
 static volatile uint32_t g_waActiveRiskRpCount = 0; /* CBs currently inside a >= 9 LOAD inline subpass/rendering */
 static volatile uint32_t g_waGsPipeCount = 0;       /* Live GS graphics pipelines */
 static volatile uint32_t g_waIndirectBufCount = 0;  /* Live VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT buffers */
+static volatile uint32_t g_waDynStridePipeCount = 0;/* Live >=2-binding dynamic-stride graphics pipelines */
+static volatile uint32_t g_waHoldCount = 0;         /* Live deferred-destroy handle references */
 
 /* Env escape hatches for diagnostics / A-B verification */
 static int g_waNoEmptyRpFix = -1;
 static int g_waNoGsIndFix = -1;
 static int g_waNoGsIndDirect = -1;
 static int g_waNoDslFix = -1;
+static int g_waNoDynStrideFix = -1;
+
+static bool wa_dyn_stride_fix_enabled(void) {
+    int v = __atomic_load_n(&g_waNoDynStrideFix, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *e = getenv("M13_NO_DYN_STRIDE_FIX");
+        v = (e && e[0] == '1') ? 1 : 0;
+        __atomic_store_n(&g_waNoDynStrideFix, v, __ATOMIC_RELAXED);
+    }
+    return v == 0;
+}
 
 static bool wa_dsl_fix_enabled(void) {
     int v = __atomic_load_n(&g_waNoDslFix, __ATOMIC_RELAXED);
@@ -233,6 +247,8 @@ static PFN_vkCmdClearAttachments r_CmdClearAttachments;
 static PFN_vkCmdExecuteCommands r_CmdExecuteCommands;
 static PFN_vkCmdPipelineBarrier r_CmdPipelineBarrier;
 static PFN_vkCmdPipelineBarrier2 r_CmdPipelineBarrier2;
+static PFN_vkCmdSetEvent r_CmdSetEvent;
+static PFN_vkCmdResetEvent r_CmdResetEvent;
 static PFN_vkCmdWaitEvents r_CmdWaitEvents;
 static PFN_vkCmdWaitEvents2 r_CmdWaitEvents2;
 
@@ -301,6 +317,8 @@ static void wa_load_procs(VkDevice dev) {
     if (!r_CmdExecuteCommands) r_CmdExecuteCommands = (PFN_vkCmdExecuteCommands)g_wa_gdpa(dev, "vkCmdExecuteCommands");
     if (!r_CmdPipelineBarrier) r_CmdPipelineBarrier = (PFN_vkCmdPipelineBarrier)g_wa_gdpa(dev, "vkCmdPipelineBarrier");
     if (!r_CmdPipelineBarrier2) r_CmdPipelineBarrier2 = (PFN_vkCmdPipelineBarrier2)wa_proc2(dev, "vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR");
+    if (!r_CmdSetEvent) r_CmdSetEvent = (PFN_vkCmdSetEvent)g_wa_gdpa(dev, "vkCmdSetEvent");
+    if (!r_CmdResetEvent) r_CmdResetEvent = (PFN_vkCmdResetEvent)g_wa_gdpa(dev, "vkCmdResetEvent");
     if (!r_CmdWaitEvents) r_CmdWaitEvents = (PFN_vkCmdWaitEvents)g_wa_gdpa(dev, "vkCmdWaitEvents");
     if (!r_CmdWaitEvents2) r_CmdWaitEvents2 = (PFN_vkCmdWaitEvents2)wa_proc2(dev, "vkCmdWaitEvents2", "vkCmdWaitEvents2KHR");
 }
@@ -392,6 +410,70 @@ typedef struct WaBufRec {
     struct WaBufRec *next;
 } WaBufRec;
 
+typedef enum WaHoldType {
+    WA_HOLD_MOD = 0,
+    WA_HOLD_PL  = 1,
+    WA_HOLD_RP  = 2,
+} WaHoldType;
+
+typedef struct WaHoldRec {
+    VkDevice dev;
+    uint64_t handle;
+    WaHoldType type;
+    uint32_t refCount;
+    bool destroyPending;
+    struct WaHoldRec *next;
+} WaHoldRec;
+
+typedef struct WaStrideVariant {
+    uint16_t validMask;
+    uint32_t strides[WA_MAX_VB_SLOTS];
+    VkPipeline pipe;
+    struct WaStrideVariant *next;
+} WaStrideVariant;
+
+#define WA_MAX_STRIDE_VARIANTS 64u
+
+typedef struct WaDynStrideTmpl {
+    VkDevice dev;
+    pthread_mutex_t lock;
+    VkGraphicsPipelineCreateInfo gpci;
+    uint16_t bindingMask;
+
+    VkPipelineShaderStageCreateInfo *stages;
+    char **stageNames;
+    VkSpecializationInfo **specInfos;
+    VkSpecializationMapEntry **specEntries;
+    void **specData;
+
+    VkPipelineVertexInputStateCreateInfo *vi;
+    VkVertexInputBindingDescription *viBindings;
+    VkVertexInputAttributeDescription *viAttrs;
+    VkPipelineVertexInputDivisorStateCreateInfoEXT *viDivCi;
+    VkVertexInputBindingDivisorDescriptionEXT *viDivs;
+
+    VkPipelineInputAssemblyStateCreateInfo *ia;
+    VkPipelineTessellationStateCreateInfo *tess;
+    VkPipelineViewportStateCreateInfo *vp;
+    VkViewport *vpViewports;
+    VkRect2D *vpScissors;
+    VkPipelineRasterizationStateCreateInfo *rs;
+    VkPipelineMultisampleStateCreateInfo *ms;
+    VkSampleMask *msSampleMask;
+    VkPipelineDepthStencilStateCreateInfo *ds;
+    VkPipelineColorBlendStateCreateInfo *cb;
+    VkPipelineColorBlendAttachmentState *cbAttachments;
+    VkPipelineDynamicStateCreateInfo *dyn;
+    VkDynamicState *dynStates;
+
+    bool hasRenderingInfo;
+    VkPipelineRenderingCreateInfo renderingInfo;
+    VkFormat *renderingColorFmts;
+
+    WaStrideVariant *variants;
+    uint32_t variantCount;
+} WaDynStrideTmpl;
+
 typedef struct WaPipeRec {
     VkDevice dev;
     VkPipeline pipe;
@@ -401,6 +483,13 @@ typedef struct WaPipeRec {
     bool dynRasterDiscard;
     bool dynStride;
     uint32_t staticStrides[WA_MAX_VB_SLOTS];
+    bool hasStaticScissor;
+    uint32_t staticScissorCount;
+    VkRect2D staticScissors[16];
+    bool hasStaticViewport;
+    uint32_t staticViewportCount;
+    VkViewport staticViewports[16];
+    WaDynStrideTmpl *dynStrideTmpl;
     struct WaPipeRec *next;
 } WaPipeRec;
 
@@ -419,19 +508,23 @@ typedef struct WaCb {
     uint32_t curSubpass;
     WaDynKey dynKey;
 
-    /* Active graphics pipeline state (Bug 1 restore + Bug 2 GS + Bug 4 static strides) */
+    /* Active graphics pipeline state (Bug 1 restore + Bug 2 GS + Bug 4 static strides/scissor) */
     VkPipeline curGfxPipe;
+    VkPipeline curBoundHwPipe;
     bool curGfxPipeBoundInSubpass;
     bool curPipeHasGs;
     bool curPipeIsGsNoTs;
     bool curPipeRasterDiscardStatic;
     bool curPipeDynRasterDiscard;
     bool curPipeDynStride;
+    bool curPipeHasDynStrideTmpl;
     uint32_t curPipeStaticStrides[WA_MAX_VB_SLOTS];
     bool dynRasterDiscardSet;
     bool dynRasterDiscardVal;
     bool hasViewport;
     bool hasScissor;
+    bool dirtyStaticViewport;
+    bool dirtyStaticScissor;
 
     /* Bug 4: BindVertexBuffers2 shadow state (16 hardware slots) */
     uint16_t vbBoundMask;
@@ -452,6 +545,7 @@ static WaViewRec *g_waViews[WA_BUCKETS] = {0};
 static WaMemRec *g_waMems[WA_BUCKETS] = {0};
 static WaBufRec *g_waBufs[WA_BUCKETS] = {0};
 static WaPipeRec *g_waPipes[WA_BUCKETS] = {0};
+static WaHoldRec *g_waHolds[WA_BUCKETS] = {0};
 static WaCb *g_waCbs[WA_BUCKETS] = {0};
 
 static WaDevState *wa_get_dev_locked(VkDevice dev, bool create) {
@@ -504,17 +598,21 @@ static void wa_reset_cb_state(WaCb *c) {
     c->curRp = VK_NULL_HANDLE;
     c->curSubpass = 0;
     c->curGfxPipe = VK_NULL_HANDLE;
+    c->curBoundHwPipe = VK_NULL_HANDLE;
     c->curGfxPipeBoundInSubpass = false;
     c->curPipeHasGs = false;
     c->curPipeIsGsNoTs = false;
     c->curPipeRasterDiscardStatic = false;
     c->curPipeDynRasterDiscard = false;
     c->curPipeDynStride = false;
+    c->curPipeHasDynStrideTmpl = false;
     memset(c->curPipeStaticStrides, 0, sizeof(c->curPipeStaticStrides));
     c->dynRasterDiscardSet = false;
     c->dynRasterDiscardVal = false;
     c->hasViewport = false;
     c->hasScissor = false;
+    c->dirtyStaticViewport = false;
+    c->dirtyStaticScissor = false;
     c->vbBoundMask = 0;
     c->vbHasSizeMask = 0;
     c->vbHasStrideMask = 0;
@@ -738,6 +836,8 @@ void wa_on_create_render_pass2(VkDevice dev, const VkRenderPassCreateInfo2 *ci, 
     free(cCounts); free(cAtts); free(dsAtts);
 }
 
+static bool wa_defer_destroy_handle(VkDevice dev, uint64_t handle, WaHoldType type);
+
 static VKAPI_ATTR void VKAPI_CALL wa_DestroyRenderPass(VkDevice dev, VkRenderPass rp, const VkAllocationCallbacks *a) {
     wa_load_procs(dev);
     if (rp && __atomic_load_n(&g_waRiskRpCount, __ATOMIC_ACQUIRE) > 0) {
@@ -764,6 +864,9 @@ static VKAPI_ATTR void VKAPI_CALL wa_DestroyRenderPass(VkDevice dev, VkRenderPas
             free(removed->subpasses);
             free(removed);
         }
+    }
+    if (rp && wa_defer_destroy_handle(dev, (uint64_t)(uintptr_t)rp, WA_HOLD_RP)) {
+        return;
     }
     if (r_DestroyRenderPass) r_DestroyRenderPass(dev, rp, a);
 }
@@ -1309,6 +1412,498 @@ static VkDeviceSize wa_lookup_buf_size(VkBuffer buf) {
     return sz;
 }
 
+/* =========================================================================
+ * Deferred handle hold table & lazy static-stride pipeline specialization
+ * ========================================================================= */
+
+static void wa_hold_add_locked(VkDevice dev, uint64_t handle, WaHoldType type) {
+    if (!handle) return;
+    uint32_t b = wa_bucket(handle ^ ((uint64_t)type * 0x9e3779b97f4a7c15ULL));
+    for (WaHoldRec *h = g_waHolds[b]; h; h = h->next) {
+        if (h->dev == dev && h->handle == handle && h->type == type) {
+            h->refCount++;
+            return;
+        }
+    }
+    WaHoldRec *h = (WaHoldRec *)calloc(1, sizeof(WaHoldRec));
+    if (!h) return;
+    h->dev = dev;
+    h->handle = handle;
+    h->type = type;
+    h->refCount = 1;
+    h->next = g_waHolds[b];
+    g_waHolds[b] = h;
+    __atomic_add_fetch(&g_waHoldCount, 1, __ATOMIC_RELEASE);
+}
+
+static bool wa_defer_destroy_handle(VkDevice dev, uint64_t handle, WaHoldType type) {
+    if (!handle) return false;
+    if (__atomic_load_n(&g_waHoldCount, __ATOMIC_ACQUIRE) == 0) return false;
+    uint32_t b = wa_bucket(handle ^ ((uint64_t)type * 0x9e3779b97f4a7c15ULL));
+    bool deferred = false;
+    pthread_mutex_lock(&g_waResLock);
+    for (WaHoldRec *h = g_waHolds[b]; h; h = h->next) {
+        if (h->dev == dev && h->handle == handle && h->type == type) {
+            if (h->refCount > 0) {
+                h->destroyPending = true;
+                deferred = true;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_waResLock);
+    return deferred;
+}
+
+bool wa_defer_destroy_shader_module(VkDevice dev, VkShaderModule mod) {
+    return wa_defer_destroy_handle(dev, (uint64_t)(uintptr_t)mod, WA_HOLD_MOD);
+}
+
+bool wa_defer_destroy_pipeline_layout(VkDevice dev, VkPipelineLayout pl) {
+    return wa_defer_destroy_handle(dev, (uint64_t)(uintptr_t)pl, WA_HOLD_PL);
+}
+
+typedef struct WaPendingRelease {
+    uint64_t handle;
+    WaHoldType type;
+} WaPendingRelease;
+
+static void wa_hold_release_locked(VkDevice dev, uint64_t handle, WaHoldType type,
+                                   WaPendingRelease *outList, uint32_t *outCount, uint32_t maxOut) {
+    if (!handle) return;
+    uint32_t b = wa_bucket(handle ^ ((uint64_t)type * 0x9e3779b97f4a7c15ULL));
+    WaHoldRec **pp = &g_waHolds[b];
+    while (*pp) {
+        WaHoldRec *h = *pp;
+        if (h->dev == dev && h->handle == handle && h->type == type) {
+            if (h->refCount > 0) h->refCount--;
+            if (h->refCount == 0) {
+                bool pend = h->destroyPending;
+                *pp = h->next;
+                free(h);
+                __atomic_sub_fetch(&g_waHoldCount, 1, __ATOMIC_RELEASE);
+                if (pend && outList && outCount && *outCount < maxOut) {
+                    outList[*outCount].handle = handle;
+                    outList[*outCount].type = type;
+                    (*outCount)++;
+                }
+            }
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+static void wa_execute_pending_releases(VkDevice dev, const WaPendingRelease *list, uint32_t count) {
+    if (!list || count == 0) return;
+    wa_load_procs(dev);
+    for (uint32_t i = 0; i < count; i++) {
+        switch (list[i].type) {
+            case WA_HOLD_MOD:
+                if (r_DestroyShaderModule)
+                    r_DestroyShaderModule(dev, (VkShaderModule)(uintptr_t)list[i].handle, NULL);
+                break;
+            case WA_HOLD_PL:
+                if (r_DestroyPipelineLayout)
+                    r_DestroyPipelineLayout(dev, (VkPipelineLayout)(uintptr_t)list[i].handle, NULL);
+                break;
+            case WA_HOLD_RP:
+                if (r_DestroyRenderPass)
+                    r_DestroyRenderPass(dev, (VkRenderPass)(uintptr_t)list[i].handle, NULL);
+                break;
+        }
+    }
+}
+
+static void wa_free_dyn_stride_tmpl(WaDynStrideTmpl *t, bool destroyVkObjects, bool releaseHolds) {
+    if (!t) return;
+    VkDevice dev = t->dev;
+    if (destroyVkObjects) {
+        wa_load_procs(dev);
+        for (WaStrideVariant *v = t->variants; v; ) {
+            WaStrideVariant *nx = v->next;
+            if (v->pipe && r_DestroyPipeline) r_DestroyPipeline(dev, v->pipe, NULL);
+            free(v);
+            v = nx;
+        }
+    } else {
+        for (WaStrideVariant *v = t->variants; v; ) {
+            WaStrideVariant *nx = v->next;
+            free(v);
+            v = nx;
+        }
+    }
+    t->variants = NULL;
+
+    if (releaseHolds) {
+        WaPendingRelease rels[32];
+        uint32_t relCount = 0;
+        pthread_mutex_lock(&g_waResLock);
+        if (t->stages) {
+            for (uint32_t i = 0; i < t->gpci.stageCount; i++) {
+                wa_hold_release_locked(dev, (uint64_t)(uintptr_t)t->stages[i].module,
+                                       WA_HOLD_MOD, rels, &relCount, 32u);
+            }
+        }
+        wa_hold_release_locked(dev, (uint64_t)(uintptr_t)t->gpci.layout, WA_HOLD_PL, rels, &relCount, 32u);
+        wa_hold_release_locked(dev, (uint64_t)(uintptr_t)t->gpci.renderPass, WA_HOLD_RP, rels, &relCount, 32u);
+        pthread_mutex_unlock(&g_waResLock);
+        wa_execute_pending_releases(dev, rels, relCount);
+    }
+
+    if (t->stages) {
+        for (uint32_t i = 0; i < t->gpci.stageCount; i++) {
+            if (t->stageNames) free(t->stageNames[i]);
+            if (t->specEntries) free(t->specEntries[i]);
+            if (t->specData) free(t->specData[i]);
+            if (t->specInfos) free(t->specInfos[i]);
+        }
+        free(t->stages);
+    }
+    free(t->stageNames);
+    free(t->specInfos);
+    free(t->specEntries);
+    free(t->specData);
+    free(t->vi);
+    free(t->viBindings);
+    free(t->viAttrs);
+    free(t->viDivCi);
+    free(t->viDivs);
+    free(t->ia);
+    free(t->tess);
+    free(t->vp);
+    free(t->vpViewports);
+    free(t->vpScissors);
+    free(t->rs);
+    free(t->ms);
+    free(t->msSampleMask);
+    free(t->ds);
+    free(t->cb);
+    free(t->cbAttachments);
+    free(t->dyn);
+    free(t->dynStates);
+    free(t->renderingColorFmts);
+    pthread_mutex_destroy(&t->lock);
+    free(t);
+}
+
+static WaDynStrideTmpl *wa_clone_dyn_stride_tmpl(VkDevice dev, const VkGraphicsPipelineCreateInfo *ci) {
+    if (!ci || !ci->pStages || ci->stageCount == 0 || !ci->pVertexInputState) return NULL;
+    WaDynStrideTmpl *t = (WaDynStrideTmpl *)calloc(1, sizeof(WaDynStrideTmpl));
+    if (!t) return NULL;
+    t->dev = dev;
+    pthread_mutex_init(&t->lock, NULL);
+
+    t->gpci = *ci;
+    t->gpci.pNext = NULL;
+    t->gpci.flags &= ~(VkPipelineCreateFlags)(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT |
+                                              VK_PIPELINE_CREATE_DERIVATIVE_BIT);
+    t->gpci.basePipelineHandle = VK_NULL_HANDLE;
+    t->gpci.basePipelineIndex = -1;
+
+    /* Stages */
+    uint32_t sc = ci->stageCount;
+    t->stages = (VkPipelineShaderStageCreateInfo *)calloc(sc, sizeof(*t->stages));
+    t->stageNames = (char **)calloc(sc, sizeof(char *));
+    t->specInfos = (VkSpecializationInfo **)calloc(sc, sizeof(VkSpecializationInfo *));
+    t->specEntries = (VkSpecializationMapEntry **)calloc(sc, sizeof(VkSpecializationMapEntry *));
+    t->specData = (void **)calloc(sc, sizeof(void *));
+    if (!t->stages || !t->stageNames || !t->specInfos || !t->specEntries || !t->specData) goto fail;
+
+    for (uint32_t i = 0; i < sc; i++) {
+        t->stages[i] = ci->pStages[i];
+        t->stages[i].pNext = NULL;
+        t->stageNames[i] = strdup(ci->pStages[i].pName ? ci->pStages[i].pName : "main");
+        if (!t->stageNames[i]) goto fail;
+        t->stages[i].pName = t->stageNames[i];
+        const VkSpecializationInfo *si = ci->pStages[i].pSpecializationInfo;
+        if (si) {
+            t->specInfos[i] = (VkSpecializationInfo *)calloc(1, sizeof(VkSpecializationInfo));
+            if (!t->specInfos[i]) goto fail;
+            *t->specInfos[i] = *si;
+            if (si->mapEntryCount > 0 && si->pMapEntries) {
+                size_t esz = sizeof(VkSpecializationMapEntry) * si->mapEntryCount;
+                t->specEntries[i] = (VkSpecializationMapEntry *)malloc(esz);
+                if (!t->specEntries[i]) goto fail;
+                memcpy(t->specEntries[i], si->pMapEntries, esz);
+                t->specInfos[i]->pMapEntries = t->specEntries[i];
+            } else {
+                t->specInfos[i]->pMapEntries = NULL;
+            }
+            if (si->dataSize > 0 && si->pData) {
+                t->specData[i] = malloc(si->dataSize);
+                if (!t->specData[i]) goto fail;
+                memcpy(t->specData[i], si->pData, si->dataSize);
+                t->specInfos[i]->pData = t->specData[i];
+            } else {
+                t->specInfos[i]->pData = NULL;
+            }
+            t->stages[i].pSpecializationInfo = t->specInfos[i];
+        } else {
+            t->stages[i].pSpecializationInfo = NULL;
+        }
+    }
+    t->gpci.pStages = t->stages;
+
+    /* Vertex input */
+    t->vi = (VkPipelineVertexInputStateCreateInfo *)calloc(1, sizeof(*t->vi));
+    if (!t->vi) goto fail;
+    *t->vi = *ci->pVertexInputState;
+    t->vi->pNext = NULL;
+    if (t->vi->vertexBindingDescriptionCount > 0 && ci->pVertexInputState->pVertexBindingDescriptions) {
+        size_t bsz = sizeof(VkVertexInputBindingDescription) * t->vi->vertexBindingDescriptionCount;
+        t->viBindings = (VkVertexInputBindingDescription *)malloc(bsz);
+        if (!t->viBindings) goto fail;
+        memcpy(t->viBindings, ci->pVertexInputState->pVertexBindingDescriptions, bsz);
+        t->vi->pVertexBindingDescriptions = t->viBindings;
+        for (uint32_t k = 0; k < t->vi->vertexBindingDescriptionCount; k++) {
+            if (t->viBindings[k].binding < WA_MAX_VB_SLOTS) {
+                t->bindingMask |= (uint16_t)(1u << t->viBindings[k].binding);
+            }
+        }
+    } else {
+        t->vi->pVertexBindingDescriptions = NULL;
+    }
+    if (t->vi->vertexAttributeDescriptionCount > 0 && ci->pVertexInputState->pVertexAttributeDescriptions) {
+        size_t asz = sizeof(VkVertexInputAttributeDescription) * t->vi->vertexAttributeDescriptionCount;
+        t->viAttrs = (VkVertexInputAttributeDescription *)malloc(asz);
+        if (!t->viAttrs) goto fail;
+        memcpy(t->viAttrs, ci->pVertexInputState->pVertexAttributeDescriptions, asz);
+        t->vi->pVertexAttributeDescriptions = t->viAttrs;
+    } else {
+        t->vi->pVertexAttributeDescriptions = NULL;
+    }
+    for (const VkBaseInStructure *b = (const VkBaseInStructure *)ci->pVertexInputState->pNext; b; b = b->pNext) {
+        if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT) {
+            const VkPipelineVertexInputDivisorStateCreateInfoEXT *dc =
+                (const VkPipelineVertexInputDivisorStateCreateInfoEXT *)b;
+            t->viDivCi = (VkPipelineVertexInputDivisorStateCreateInfoEXT *)calloc(1, sizeof(*t->viDivCi));
+            if (!t->viDivCi) goto fail;
+            *t->viDivCi = *dc;
+            t->viDivCi->pNext = NULL;
+            if (dc->vertexBindingDivisorCount > 0 && dc->pVertexBindingDivisors) {
+                size_t dsz = sizeof(VkVertexInputBindingDivisorDescriptionEXT) * dc->vertexBindingDivisorCount;
+                t->viDivs = (VkVertexInputBindingDivisorDescriptionEXT *)malloc(dsz);
+                if (!t->viDivs) goto fail;
+                memcpy(t->viDivs, dc->pVertexBindingDivisors, dsz);
+                t->viDivCi->pVertexBindingDivisors = t->viDivs;
+            } else {
+                t->viDivCi->pVertexBindingDivisors = NULL;
+            }
+            t->vi->pNext = t->viDivCi;
+            break;
+        }
+    }
+    t->gpci.pVertexInputState = t->vi;
+
+    if (ci->pInputAssemblyState) {
+        t->ia = (VkPipelineInputAssemblyStateCreateInfo *)malloc(sizeof(*t->ia));
+        if (!t->ia) goto fail;
+        *t->ia = *ci->pInputAssemblyState;
+        t->ia->pNext = NULL;
+        t->gpci.pInputAssemblyState = t->ia;
+    }
+    if (ci->pTessellationState) {
+        t->tess = (VkPipelineTessellationStateCreateInfo *)malloc(sizeof(*t->tess));
+        if (!t->tess) goto fail;
+        *t->tess = *ci->pTessellationState;
+        t->tess->pNext = NULL;
+        t->gpci.pTessellationState = t->tess;
+    }
+    if (ci->pViewportState) {
+        t->vp = (VkPipelineViewportStateCreateInfo *)malloc(sizeof(*t->vp));
+        if (!t->vp) goto fail;
+        *t->vp = *ci->pViewportState;
+        t->vp->pNext = NULL;
+        if (t->vp->viewportCount > 0 && ci->pViewportState->pViewports) {
+            size_t sz = sizeof(VkViewport) * t->vp->viewportCount;
+            t->vpViewports = (VkViewport *)malloc(sz);
+            if (!t->vpViewports) goto fail;
+            memcpy(t->vpViewports, ci->pViewportState->pViewports, sz);
+            t->vp->pViewports = t->vpViewports;
+        } else {
+            t->vp->pViewports = NULL;
+        }
+        if (t->vp->scissorCount > 0 && ci->pViewportState->pScissors) {
+            size_t sz = sizeof(VkRect2D) * t->vp->scissorCount;
+            t->vpScissors = (VkRect2D *)malloc(sz);
+            if (!t->vpScissors) goto fail;
+            memcpy(t->vpScissors, ci->pViewportState->pScissors, sz);
+            t->vp->pScissors = t->vpScissors;
+        } else {
+            t->vp->pScissors = NULL;
+        }
+        t->gpci.pViewportState = t->vp;
+    }
+    if (ci->pRasterizationState) {
+        t->rs = (VkPipelineRasterizationStateCreateInfo *)malloc(sizeof(*t->rs));
+        if (!t->rs) goto fail;
+        *t->rs = *ci->pRasterizationState;
+        t->rs->pNext = NULL;
+        t->gpci.pRasterizationState = t->rs;
+    }
+    if (ci->pMultisampleState) {
+        t->ms = (VkPipelineMultisampleStateCreateInfo *)malloc(sizeof(*t->ms));
+        if (!t->ms) goto fail;
+        *t->ms = *ci->pMultisampleState;
+        t->ms->pNext = NULL;
+        if (ci->pMultisampleState->pSampleMask) {
+            uint32_t words = ((uint32_t)t->ms->rasterizationSamples + 31u) / 32u;
+            if (words == 0) words = 1u;
+            t->msSampleMask = (VkSampleMask *)malloc(sizeof(VkSampleMask) * words);
+            if (!t->msSampleMask) goto fail;
+            memcpy(t->msSampleMask, ci->pMultisampleState->pSampleMask, sizeof(VkSampleMask) * words);
+            t->ms->pSampleMask = t->msSampleMask;
+        }
+        t->gpci.pMultisampleState = t->ms;
+    }
+    if (ci->pDepthStencilState) {
+        t->ds = (VkPipelineDepthStencilStateCreateInfo *)malloc(sizeof(*t->ds));
+        if (!t->ds) goto fail;
+        *t->ds = *ci->pDepthStencilState;
+        t->ds->pNext = NULL;
+        t->gpci.pDepthStencilState = t->ds;
+    }
+    if (ci->pColorBlendState) {
+        t->cb = (VkPipelineColorBlendStateCreateInfo *)malloc(sizeof(*t->cb));
+        if (!t->cb) goto fail;
+        *t->cb = *ci->pColorBlendState;
+        t->cb->pNext = NULL;
+        if (t->cb->attachmentCount > 0 && ci->pColorBlendState->pAttachments) {
+            size_t sz = sizeof(VkPipelineColorBlendAttachmentState) * t->cb->attachmentCount;
+            t->cbAttachments = (VkPipelineColorBlendAttachmentState *)malloc(sz);
+            if (!t->cbAttachments) goto fail;
+            memcpy(t->cbAttachments, ci->pColorBlendState->pAttachments, sz);
+            t->cb->pAttachments = t->cbAttachments;
+        } else {
+            t->cb->pAttachments = NULL;
+        }
+        t->gpci.pColorBlendState = t->cb;
+    }
+    if (ci->pDynamicState && ci->pDynamicState->pDynamicStates && ci->pDynamicState->dynamicStateCount > 0) {
+        uint32_t dc = ci->pDynamicState->dynamicStateCount;
+        t->dynStates = (VkDynamicState *)malloc(sizeof(VkDynamicState) * dc);
+        if (!t->dynStates) goto fail;
+        uint32_t keep = 0;
+        for (uint32_t d = 0; d < dc; d++) {
+            VkDynamicState ds = ci->pDynamicState->pDynamicStates[d];
+            if (ds == VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE) continue;
+            t->dynStates[keep++] = ds;
+        }
+        if (keep > 0) {
+            t->dyn = (VkPipelineDynamicStateCreateInfo *)malloc(sizeof(*t->dyn));
+            if (!t->dyn) goto fail;
+            *t->dyn = *ci->pDynamicState;
+            t->dyn->pNext = NULL;
+            t->dyn->dynamicStateCount = keep;
+            t->dyn->pDynamicStates = t->dynStates;
+            t->gpci.pDynamicState = t->dyn;
+        } else {
+            t->gpci.pDynamicState = NULL;
+        }
+    } else {
+        t->gpci.pDynamicState = NULL;
+    }
+
+    for (const VkBaseInStructure *b = (const VkBaseInStructure *)ci->pNext; b; b = b->pNext) {
+        if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+            const VkPipelineRenderingCreateInfo *rc = (const VkPipelineRenderingCreateInfo *)b;
+            t->hasRenderingInfo = true;
+            t->renderingInfo = *rc;
+            t->renderingInfo.pNext = NULL;
+            t->renderingInfo.depthAttachmentFormat = m13_subst_vk_format(rc->depthAttachmentFormat);
+            t->renderingInfo.stencilAttachmentFormat = m13_subst_vk_format(rc->stencilAttachmentFormat);
+            if (rc->colorAttachmentCount > 0 && rc->pColorAttachmentFormats) {
+                t->renderingColorFmts = (VkFormat *)malloc(sizeof(VkFormat) * rc->colorAttachmentCount);
+                if (!t->renderingColorFmts) goto fail;
+                for (uint32_t f = 0; f < rc->colorAttachmentCount; f++) {
+                    t->renderingColorFmts[f] = m13_subst_vk_format(rc->pColorAttachmentFormats[f]);
+                }
+                t->renderingInfo.pColorAttachmentFormats = t->renderingColorFmts;
+            } else {
+                t->renderingInfo.pColorAttachmentFormats = NULL;
+            }
+            t->gpci.pNext = &t->renderingInfo;
+            break;
+        }
+    }
+
+    return t;
+fail:
+    wa_free_dyn_stride_tmpl(t, false, false);
+    return NULL;
+}
+
+static VkPipeline wa_get_or_create_stride_variant(WaDynStrideTmpl *t, uint16_t mask,
+                                                  const uint32_t strides[WA_MAX_VB_SLOTS]) {
+    if (!t || !r_CreateGraphicsPipelines) return VK_NULL_HANDLE;
+    uint16_t effMask = (uint16_t)(mask & t->bindingMask);
+    if (effMask == 0) return VK_NULL_HANDLE;
+
+    pthread_mutex_lock(&t->lock);
+    for (WaStrideVariant *v = t->variants; v; v = v->next) {
+        if (v->validMask != effMask) continue;
+        bool eq = true;
+        for (uint32_t s = 0; s < WA_MAX_VB_SLOTS; s++) {
+            if ((effMask & (1u << s)) && v->strides[s] != strides[s]) { eq = false; break; }
+        }
+        if (eq) {
+            VkPipeline p = v->pipe;
+            pthread_mutex_unlock(&t->lock);
+            return p;
+        }
+    }
+
+    if (t->variantCount >= WA_MAX_STRIDE_VARIANTS) {
+        pthread_mutex_unlock(&t->lock);
+        return VK_NULL_HANDLE;
+    }
+
+    uint32_t bdCount = t->vi->vertexBindingDescriptionCount;
+    VkVertexInputBindingDescription bdsStack[WA_MAX_VB_SLOTS];
+    VkVertexInputBindingDescription *bds = (bdCount <= WA_MAX_VB_SLOTS)
+        ? bdsStack : (VkVertexInputBindingDescription *)malloc(sizeof(*bds) * bdCount);
+    if (!bds) {
+        pthread_mutex_unlock(&t->lock);
+        return VK_NULL_HANDLE;
+    }
+    memcpy(bds, t->viBindings, sizeof(*bds) * bdCount);
+    for (uint32_t k = 0; k < bdCount; k++) {
+        uint32_t slot = bds[k].binding;
+        if (slot < WA_MAX_VB_SLOTS && (effMask & (1u << slot))) {
+            bds[k].stride = strides[slot];
+        }
+    }
+
+    VkPipelineVertexInputStateCreateInfo localVi = *t->vi;
+    localVi.pVertexBindingDescriptions = bds;
+    VkGraphicsPipelineCreateInfo localGpci = t->gpci;
+    localGpci.pVertexInputState = &localVi;
+
+    VkPipeline variant = VK_NULL_HANDLE;
+    VkResult r = r_CreateGraphicsPipelines(t->dev, VK_NULL_HANDLE, 1, &localGpci, NULL, &variant);
+    if (bds != bdsStack) free(bds);
+
+    if (r == VK_SUCCESS && variant != VK_NULL_HANDLE) {
+        WaStrideVariant *node = (WaStrideVariant *)calloc(1, sizeof(*node));
+        if (node) {
+            node->validMask = effMask;
+            for (uint32_t s = 0; s < WA_MAX_VB_SLOTS; s++) {
+                node->strides[s] = (effMask & (1u << s)) ? strides[s] : 0u;
+            }
+            node->pipe = variant;
+            node->next = t->variants;
+            t->variants = node;
+            t->variantCount++;
+        } else if (r_DestroyPipeline) {
+            r_DestroyPipeline(t->dev, variant, NULL);
+            variant = VK_NULL_HANDLE;
+        }
+    }
+    pthread_mutex_unlock(&t->lock);
+    return variant;
+}
+
 void wa_on_create_graphics_pipelines(VkDevice dev, uint32_t count,
                                      const VkGraphicsPipelineCreateInfo *cis,
                                      const VkPipeline *pipes) {
@@ -1329,11 +1924,15 @@ void wa_on_create_graphics_pipelines(VkDevice dev, uint32_t count,
                                     cis[i].pRasterizationState->rasterizerDiscardEnable == VK_TRUE);
         bool dynRasterDiscard = false;
         bool dynStride = false;
+        bool dynScissor = false;
+        bool dynViewport = false;
         if (cis[i].pDynamicState && cis[i].pDynamicState->pDynamicStates) {
             for (uint32_t d = 0; d < cis[i].pDynamicState->dynamicStateCount; d++) {
                 VkDynamicState ds = cis[i].pDynamicState->pDynamicStates[d];
                 if (ds == VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE) dynRasterDiscard = true;
                 if (ds == VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE) dynStride = true;
+                if (ds == VK_DYNAMIC_STATE_SCISSOR || ds == VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT) dynScissor = true;
+                if (ds == VK_DYNAMIC_STATE_VIEWPORT || ds == VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT) dynViewport = true;
             }
         }
 
@@ -1354,9 +1953,42 @@ void wa_on_create_graphics_pipelines(VkDevice dev, uint32_t count,
                 }
             }
         }
+        if (cis[i].pViewportState) {
+            if (!dynScissor && cis[i].pViewportState->scissorCount > 0 &&
+                cis[i].pViewportState->scissorCount <= 16u && cis[i].pViewportState->pScissors) {
+                rec->hasStaticScissor = true;
+                rec->staticScissorCount = cis[i].pViewportState->scissorCount;
+                memcpy(rec->staticScissors, cis[i].pViewportState->pScissors,
+                       sizeof(VkRect2D) * rec->staticScissorCount);
+            }
+            if (!dynViewport && cis[i].pViewportState->viewportCount > 0 &&
+                cis[i].pViewportState->viewportCount <= 16u && cis[i].pViewportState->pViewports) {
+                rec->hasStaticViewport = true;
+                rec->staticViewportCount = cis[i].pViewportState->viewportCount;
+                memcpy(rec->staticViewports, cis[i].pViewportState->pViewports,
+                       sizeof(VkViewport) * rec->staticViewportCount);
+            }
+        }
+
+        /* Bug 4d: vendor dynamic stride emitter (0x3065a8) writes strides[attr2bind[i]] to both
+         * Position Shader (0x5280+i*0x40) and Varying Shader (0x6280+i*0x40) HW attribute slots,
+         * corrupting vertex fetch whenever TBDR split assigns different bindings to slot i. */
+        if (dynStride && wa_dyn_stride_fix_enabled() &&
+            cis[i].pVertexInputState && cis[i].pVertexInputState->vertexBindingDescriptionCount >= 2u) {
+            rec->dynStrideTmpl = wa_clone_dyn_stride_tmpl(dev, &cis[i]);
+        }
 
         uint32_t b = wa_bucket((uint64_t)(uintptr_t)pipes[i]);
         pthread_mutex_lock(&g_waResLock);
+        if (rec->dynStrideTmpl) {
+            WaDynStrideTmpl *t = rec->dynStrideTmpl;
+            for (uint32_t s = 0; s < t->gpci.stageCount; s++) {
+                wa_hold_add_locked(dev, (uint64_t)(uintptr_t)t->stages[s].module, WA_HOLD_MOD);
+            }
+            wa_hold_add_locked(dev, (uint64_t)(uintptr_t)t->gpci.layout, WA_HOLD_PL);
+            wa_hold_add_locked(dev, (uint64_t)(uintptr_t)t->gpci.renderPass, WA_HOLD_RP);
+            __atomic_add_fetch(&g_waDynStridePipeCount, 1, __ATOMIC_RELEASE);
+        }
         rec->next = g_waPipes[b];
         g_waPipes[b] = rec;
         if (hasGs) __atomic_add_fetch(&g_waGsPipeCount, 1, __ATOMIC_RELEASE);
@@ -1366,6 +1998,7 @@ void wa_on_create_graphics_pipelines(VkDevice dev, uint32_t count,
 
 void wa_on_destroy_pipeline(VkPipeline pipe) {
     if (!pipe) return;
+    WaDynStrideTmpl *deadTmpl = NULL;
     uint32_t b = wa_bucket((uint64_t)(uintptr_t)pipe);
     pthread_mutex_lock(&g_waResLock);
     WaPipeRec **pp = &g_waPipes[b];
@@ -1374,12 +2007,19 @@ void wa_on_destroy_pipeline(VkPipeline pipe) {
             WaPipeRec *t = *pp;
             *pp = t->next;
             if (t->hasGs) __atomic_sub_fetch(&g_waGsPipeCount, 1, __ATOMIC_RELEASE);
+            if (t->dynStrideTmpl) {
+                deadTmpl = t->dynStrideTmpl;
+                __atomic_sub_fetch(&g_waDynStridePipeCount, 1, __ATOMIC_RELEASE);
+            }
             free(t);
             break;
         }
         pp = &(*pp)->next;
     }
     pthread_mutex_unlock(&g_waResLock);
+    if (deadTmpl) {
+        wa_free_dyn_stride_tmpl(deadTmpl, true, true);
+    }
 }
 
 /* =========================================================================
@@ -1492,6 +2132,8 @@ void wa_on_destroy_device(VkDevice dev) {
 
     WaRpRec *deadRps = NULL;
     WaDevState *deadDev = NULL;
+    WaPipeRec *deadDynPipes = NULL;
+    WaHoldRec *deadHolds = NULL;
     pthread_mutex_lock(&g_waResLock);
     for (uint32_t b = 0; b < WA_BUCKETS; b++) {
         WaRpRec **rpp = &g_waRps[b];
@@ -1531,8 +2173,23 @@ void wa_on_destroy_device(VkDevice dev) {
             if ((*ppp)->dev == dev) {
                 WaPipeRec *t = *ppp; *ppp = t->next;
                 if (t->hasGs) __atomic_sub_fetch(&g_waGsPipeCount, 1, __ATOMIC_RELEASE);
-                free(t);
+                if (t->dynStrideTmpl) {
+                    __atomic_sub_fetch(&g_waDynStridePipeCount, 1, __ATOMIC_RELEASE);
+                    t->next = deadDynPipes;
+                    deadDynPipes = t;
+                } else {
+                    free(t);
+                }
             } else ppp = &(*ppp)->next;
+        }
+        WaHoldRec **hpp = &g_waHolds[b];
+        while (*hpp) {
+            if ((*hpp)->dev == dev) {
+                WaHoldRec *t = *hpp; *hpp = t->next;
+                __atomic_sub_fetch(&g_waHoldCount, 1, __ATOMIC_RELEASE);
+                t->next = deadHolds;
+                deadHolds = t;
+            } else hpp = &(*hpp)->next;
         }
     }
     WaDevState **dp = &g_waDevs;
@@ -1541,6 +2198,22 @@ void wa_on_destroy_device(VkDevice dev) {
         dp = &(*dp)->next;
     }
     pthread_mutex_unlock(&g_waResLock);
+
+    while (deadDynPipes) {
+        WaPipeRec *nx = deadDynPipes->next;
+        wa_free_dyn_stride_tmpl(deadDynPipes->dynStrideTmpl, true, false);
+        free(deadDynPipes);
+        deadDynPipes = nx;
+    }
+    while (deadHolds) {
+        WaHoldRec *nx = deadHolds->next;
+        if (deadHolds->destroyPending) {
+            WaPendingRelease pr = { deadHolds->handle, deadHolds->type };
+            wa_execute_pending_releases(dev, &pr, 1u);
+        }
+        free(deadHolds);
+        deadHolds = nx;
+    }
 
     while (deadRps) {
         WaRpRec *nx = deadRps->next;
@@ -1809,6 +2482,7 @@ static void wa_restore_state_after_dummy(WaCb *c, bool insideRenderPass) {
          * Inside RP (before NextSubpass): only restore if bound in this subpass. */
         if (!insideRenderPass || c->curGfxPipeBoundInSubpass) {
             r_CmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, c->curGfxPipe);
+            c->curBoundHwPipe = c->curGfxPipe;
         }
     }
     if (c->vbHasStrideMask != 0 || c->vbHasSizeMask != 0) {
@@ -2093,16 +2767,30 @@ void wa_on_bind_pipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline 
     if (bp != VK_PIPELINE_BIND_POINT_GRAPHICS) return;
     WaCb *c = wa_find_cb(cb);
     if (!c) return;
+    bool sameHwPipe = (pipe != VK_NULL_HANDLE && c->curGfxPipe == pipe && c->curBoundHwPipe == pipe);
+    bool wasDirtyScissor = c->dirtyStaticScissor;
+    bool wasDirtyViewport = c->dirtyStaticViewport;
     c->curGfxPipe = pipe;
+    c->curBoundHwPipe = pipe;
+    c->dirtyStaticScissor = false;
+    c->dirtyStaticViewport = false;
     if (c->inRp) c->curGfxPipeBoundInSubpass = true;
     c->curPipeHasGs = false;
     c->curPipeIsGsNoTs = false;
     c->curPipeRasterDiscardStatic = false;
     c->curPipeDynRasterDiscard = false;
     c->curPipeDynStride = false;
+    c->curPipeHasDynStrideTmpl = false;
     memset(c->curPipeStaticStrides, 0, sizeof(c->curPipeStaticStrides));
 
     if (!pipe) return;
+    bool hasStaticScissor = false;
+    uint32_t staticScissorCount = 0;
+    VkRect2D staticScissors[16];
+    bool hasStaticViewport = false;
+    uint32_t staticViewportCount = 0;
+    VkViewport staticViewports[16];
+
     uint32_t b = wa_bucket((uint64_t)(uintptr_t)pipe);
     pthread_mutex_lock(&g_waResLock);
     for (WaPipeRec *r = g_waPipes[b]; r; r = r->next) {
@@ -2112,15 +2800,94 @@ void wa_on_bind_pipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline 
             c->curPipeRasterDiscardStatic = r->rasterDiscardStatic;
             c->curPipeDynRasterDiscard = r->dynRasterDiscard;
             c->curPipeDynStride = r->dynStride;
+            c->curPipeHasDynStrideTmpl = (r->dynStrideTmpl != NULL);
             memcpy(c->curPipeStaticStrides, r->staticStrides, sizeof(c->curPipeStaticStrides));
+            if (sameHwPipe) {
+                if (wasDirtyScissor && r->hasStaticScissor && r->staticScissorCount <= 16u) {
+                    hasStaticScissor = true;
+                    staticScissorCount = r->staticScissorCount;
+                    memcpy(staticScissors, r->staticScissors, sizeof(VkRect2D) * staticScissorCount);
+                }
+                if (wasDirtyViewport && r->hasStaticViewport && r->staticViewportCount <= 16u) {
+                    hasStaticViewport = true;
+                    staticViewportCount = r->staticViewportCount;
+                    memcpy(staticViewports, r->staticViewports, sizeof(VkViewport) * staticViewportCount);
+                }
+            }
             break;
         }
     }
     pthread_mutex_unlock(&g_waResLock);
+
+    /* Vendor vkCmdBindPipeline (0xe86c4) early-returns when binding the same pipeline twice,
+     * leaving static scissor/viewport overwritten by an intervening vkCmdSetScissor/Viewport. */
+    if (hasStaticScissor) {
+        if (!r_CmdSetScissor) { VkDevice d = c->dev ? c->dev : wa_any_dev(); if (d) wa_load_procs(d); }
+        if (r_CmdSetScissor) r_CmdSetScissor(cb, 0, staticScissorCount, staticScissors);
+    }
+    if (hasStaticViewport) {
+        if (!r_CmdSetViewport) { VkDevice d = c->dev ? c->dev : wa_any_dev(); if (d) wa_load_procs(d); }
+        if (r_CmdSetViewport) r_CmdSetViewport(cb, 0, staticViewportCount, staticViewports);
+    }
+
     /* Binding a pipeline without dynamic vertex stride disturbs dynamic stride state
      * (and vendor 0x3056a8 overwrites cmdBuf+0x1954 with the pipeline's static strides). */
     if (!c->curPipeDynStride) {
         c->vbHasStrideMask = 0;
+    }
+}
+
+void wa_prepare_draw(VkCommandBuffer cb) {
+    if (__atomic_load_n(&g_waDynStridePipeCount, __ATOMIC_ACQUIRE) == 0) return;
+    WaCb *c = wa_find_cb(cb);
+    if (!c || !c->curPipeHasDynStrideTmpl || !c->curGfxPipe || c->vbHasStrideMask == 0) return;
+
+    WaDynStrideTmpl *tmpl = NULL;
+    uint16_t bindingMask = 0;
+    uint32_t b = wa_bucket((uint64_t)(uintptr_t)c->curGfxPipe);
+    pthread_mutex_lock(&g_waResLock);
+    for (WaPipeRec *r = g_waPipes[b]; r; r = r->next) {
+        if (r->pipe == c->curGfxPipe) {
+            tmpl = r->dynStrideTmpl;
+            if (tmpl) bindingMask = tmpl->bindingMask;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_waResLock);
+    if (!tmpl || !bindingMask) return;
+
+    uint16_t effMask = (uint16_t)(c->vbHasStrideMask & bindingMask);
+    if (effMask == 0) return;
+
+    /* Check whether all active bindings share the exact same stride (native path is safe then) */
+    uint32_t strides32[WA_MAX_VB_SLOTS] = {0};
+    bool firstSet = false;
+    uint32_t firstStride = 0;
+    bool allEqual = true;
+    for (uint32_t s = 0; s < WA_MAX_VB_SLOTS; s++) {
+        if (effMask & (1u << s)) {
+            strides32[s] = (uint32_t)c->vbStrides[s];
+            if (!firstSet) { firstStride = strides32[s]; firstSet = true; }
+            else if (strides32[s] != firstStride) allEqual = false;
+        }
+    }
+
+    VkDevice dev = c->dev ? c->dev : wa_any_dev();
+    if (dev) wa_load_procs(dev);
+    if (!r_CmdBindPipeline) return;
+
+    if (allEqual && effMask == bindingMask) {
+        if (c->curBoundHwPipe != c->curGfxPipe) {
+            r_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, c->curGfxPipe);
+            c->curBoundHwPipe = c->curGfxPipe;
+        }
+        return;
+    }
+
+    VkPipeline variant = wa_get_or_create_stride_variant(tmpl, effMask, strides32);
+    if (variant != VK_NULL_HANDLE && c->curBoundHwPipe != variant) {
+        r_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, variant);
+        c->curBoundHwPipe = variant;
     }
 }
 
@@ -2285,6 +3052,7 @@ static VKAPI_ATTR void VKAPI_CALL wa_CmdDrawIndirectCount(VkCommandBuffer cb, Vk
                                                           VkDeviceSize countBufferOffset,
                                                           uint32_t maxDrawCount, uint32_t stride) {
     if (!r_CmdDrawIndirectCount) { VkDevice d = wa_any_dev(); if (d) wa_load_procs(d); }
+    wa_prepare_draw(cb);
     wa_on_draw(cb, maxDrawCount > 0);
     if (r_CmdDrawIndirectCount) {
         r_CmdDrawIndirectCount(cb, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
@@ -2296,6 +3064,7 @@ static VKAPI_ATTR void VKAPI_CALL wa_CmdDrawIndexedIndirectCount(VkCommandBuffer
                                                                  VkDeviceSize countBufferOffset,
                                                                  uint32_t maxDrawCount, uint32_t stride) {
     if (!r_CmdDrawIndexedIndirectCount) { VkDevice d = wa_any_dev(); if (d) wa_load_procs(d); }
+    wa_prepare_draw(cb);
     wa_on_draw(cb, maxDrawCount > 0);
     if (r_CmdDrawIndexedIndirectCount) {
         r_CmdDrawIndexedIndirectCount(cb, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
@@ -2340,7 +3109,7 @@ static VKAPI_ATTR void VKAPI_CALL wa_CmdSetViewport(VkCommandBuffer cb, uint32_t
     if (!r_CmdSetViewport) { VkDevice d = wa_any_dev(); if (d) wa_load_procs(d); }
     if (count > 0) {
         WaCb *c = wa_find_cb(cb);
-        if (c) c->hasViewport = true;
+        if (c) { c->hasViewport = true; c->dirtyStaticViewport = true; }
     }
     if (r_CmdSetViewport) r_CmdSetViewport(cb, first, count, vps);
 }
@@ -2350,7 +3119,7 @@ static VKAPI_ATTR void VKAPI_CALL wa_CmdSetScissor(VkCommandBuffer cb, uint32_t 
     if (!r_CmdSetScissor) { VkDevice d = wa_any_dev(); if (d) wa_load_procs(d); }
     if (count > 0) {
         WaCb *c = wa_find_cb(cb);
-        if (c) c->hasScissor = true;
+        if (c) { c->hasScissor = true; c->dirtyStaticScissor = true; }
     }
     if (r_CmdSetScissor) r_CmdSetScissor(cb, first, count, scs);
 }
@@ -2360,7 +3129,7 @@ static VKAPI_ATTR void VKAPI_CALL wa_CmdSetViewportWithCount(VkCommandBuffer cb,
     if (!r_CmdSetViewportWithCount) { VkDevice d = wa_any_dev(); if (d) wa_load_procs(d); }
     if (count > 0) {
         WaCb *c = wa_find_cb(cb);
-        if (c) c->hasViewport = true;
+        if (c) { c->hasViewport = true; c->dirtyStaticViewport = true; }
     }
     if (r_CmdSetViewportWithCount) r_CmdSetViewportWithCount(cb, count, vps);
 }
@@ -2370,7 +3139,7 @@ static VKAPI_ATTR void VKAPI_CALL wa_CmdSetScissorWithCount(VkCommandBuffer cb, 
     if (!r_CmdSetScissorWithCount) { VkDevice d = wa_any_dev(); if (d) wa_load_procs(d); }
     if (count > 0) {
         WaCb *c = wa_find_cb(cb);
-        if (c) c->hasScissor = true;
+        if (c) { c->hasScissor = true; c->dirtyStaticScissor = true; }
     }
     if (r_CmdSetScissorWithCount) r_CmdSetScissorWithCount(cb, count, scs);
 }
@@ -2737,6 +3506,40 @@ static VKAPI_ATTR void VKAPI_CALL wa_CmdWaitEvents(VkCommandBuffer cb,
     }
 }
 
+static VKAPI_ATTR void VKAPI_CALL wa_CmdSetEvent2(VkCommandBuffer cb,
+                                                  VkEvent event,
+                                                  const VkDependencyInfo *pDependencyInfo) {
+    if (!r_CmdSetEvent) { VkDevice d = wa_any_dev(); if (d) wa_load_procs(d); }
+    if (!r_CmdSetEvent) return;
+    /* Vendor 0x388e9c checks event->version tag (SetEvent=1 vs SetEvent2=2) and silently skips
+     * the hardware wait when SetEvent2(2) is paired with wa_CmdWaitEvents2 -> v1 WaitEvents(1).
+     * Translate SetEvent2 to v1 SetEvent so event tags stay consistent with WaitEvents2. */
+    VkPipelineStageFlags srcStages = 0;
+    if (pDependencyInfo) {
+        for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount && pDependencyInfo->pMemoryBarriers; i++) {
+            srcStages |= wa_stage2_to_stage1(pDependencyInfo->pMemoryBarriers[i].srcStageMask);
+        }
+        for (uint32_t i = 0; i < pDependencyInfo->bufferMemoryBarrierCount && pDependencyInfo->pBufferMemoryBarriers; i++) {
+            srcStages |= wa_stage2_to_stage1(pDependencyInfo->pBufferMemoryBarriers[i].srcStageMask);
+        }
+        for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount && pDependencyInfo->pImageMemoryBarriers; i++) {
+            srcStages |= wa_stage2_to_stage1(pDependencyInfo->pImageMemoryBarriers[i].srcStageMask);
+        }
+    }
+    if (srcStages == 0) srcStages = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    r_CmdSetEvent(cb, event, srcStages);
+}
+
+static VKAPI_ATTR void VKAPI_CALL wa_CmdResetEvent2(VkCommandBuffer cb,
+                                                    VkEvent event,
+                                                    VkPipelineStageFlags2 stageMask) {
+    if (!r_CmdResetEvent) { VkDevice d = wa_any_dev(); if (d) wa_load_procs(d); }
+    if (!r_CmdResetEvent) return;
+    VkPipelineStageFlags stage1 = wa_stage2_to_stage1(stageMask);
+    if (stage1 == 0) stage1 = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    r_CmdResetEvent(cb, event, stage1);
+}
+
 static VKAPI_ATTR void VKAPI_CALL wa_CmdWaitEvents2(VkCommandBuffer cb,
                                                     uint32_t eventCount,
                                                     const VkEvent *pEvents,
@@ -2850,6 +3653,16 @@ PFN_vkVoidFunction wa_GetDeviceProcAddr(VkDevice dev, const char *name) {
     if (!strcmp(name, "vkCmdPipelineBarrier2") || !strcmp(name, "vkCmdPipelineBarrier2KHR")) {
         if (wa_proc2(dev, "vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR"))
             return (PFN_vkVoidFunction)wa_CmdPipelineBarrier2;
+        return NULL;
+    }
+    if (!strcmp(name, "vkCmdSetEvent2") || !strcmp(name, "vkCmdSetEvent2KHR")) {
+        if (wa_proc2(dev, "vkCmdSetEvent2", "vkCmdSetEvent2KHR") || wa_proc2(dev, "vkCmdSetEvent", NULL))
+            return (PFN_vkVoidFunction)wa_CmdSetEvent2;
+        return NULL;
+    }
+    if (!strcmp(name, "vkCmdResetEvent2") || !strcmp(name, "vkCmdResetEvent2KHR")) {
+        if (wa_proc2(dev, "vkCmdResetEvent2", "vkCmdResetEvent2KHR") || wa_proc2(dev, "vkCmdResetEvent", NULL))
+            return (PFN_vkVoidFunction)wa_CmdResetEvent2;
         return NULL;
     }
     if (!strcmp(name, "vkCmdWaitEvents")) return (PFN_vkVoidFunction)wa_CmdWaitEvents;
