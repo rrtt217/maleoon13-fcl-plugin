@@ -3326,6 +3326,7 @@ static VKAPI_ATTR void VKAPI_CALL wa_CmdClearAttachments(VkCommandBuffer cb, uin
 static VKAPI_ATTR void VKAPI_CALL wa_CmdExecuteCommands(VkCommandBuffer cb, uint32_t count,
                                                         const VkCommandBuffer *pSecondary) {
     if (!r_CmdExecuteCommands) { VkDevice d = wa_any_dev(); if (d) wa_load_procs(d); }
+    div_on_execute_commands(cb, count, pSecondary);
     if (count > 0 && __atomic_load_n(&g_waActiveRiskRpCount, __ATOMIC_ACQUIRE) > 0) {
         WaCb *c = wa_find_cb(cb);
         if (c && c->rpNeedDummy) c->rpHasDraw = true;

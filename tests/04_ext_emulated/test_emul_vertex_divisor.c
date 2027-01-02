@@ -47,6 +47,10 @@ int main(void) {
     M13_DP(&ctx, PFN_vkCmdDrawIndexedIndirectCount, vkCmdDrawIndexedIndirectCount);
     M13_DP(&ctx, PFN_vkCmdPipelineBarrier, vkCmdPipelineBarrier);
     M13_DP(&ctx, PFN_vkCmdCopyImageToBuffer, vkCmdCopyImageToBuffer);
+    M13_DP(&ctx, PFN_vkCmdExecuteCommands, vkCmdExecuteCommands);
+    M13_DP(&ctx, PFN_vkAllocateCommandBuffers, vkAllocateCommandBuffers);
+    M13_DP(&ctx, PFN_vkBeginCommandBuffer, vkBeginCommandBuffer);
+    M13_DP(&ctx, PFN_vkEndCommandBuffer, vkEndCommandBuffer);
     M13_DP(&ctx, PFN_vkResetCommandPool, vkResetCommandPool);
     M13_DP(&ctx, PFN_vkFreeCommandBuffers, vkFreeCommandBuffers);
 
@@ -270,6 +274,36 @@ int main(void) {
     if (!(pTM[0]==0&&pTM[1]==255&&pTM[2]==0 && pBR[0]==0&&pBR[1]==0&&pBR[2]==255 && pBL[0]==0&&pBL[1]==255&&pBL[2]==255 && pTL[0]==0&&pTL[1]==0&&pTL[2]==0)) {
         m13_fail(&ctx, "draw[Indexed]IndirectCount dual(2,3) firstInstance>0");
     }
+
+    /* Part G: Secondary command buffer with divisor=0 + firstInstance=1 executed via vkCmdExecuteCommands */
+    VkCommandBuffer secCb = VK_NULL_HANDLE;
+    vkAllocateCommandBuffers(ctx.dev, &(VkCommandBufferAllocateInfo){
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, ctx.pool, VK_COMMAND_BUFFER_LEVEL_SECONDARY, 1
+    }, &secCb);
+    VkCommandBufferInheritanceInfo inh = {
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, NULL, rp, 0, fb, VK_FALSE, 0, 0
+    };
+    vkBeginCommandBuffer(secCb, &(VkCommandBufferBeginInfo){
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL,
+        VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT, &inh
+    });
+    vkCmdBindVertexBuffers(secCb, 0, 3, bsM, osM);
+    vkCmdBindPipeline(secCb, VK_PIPELINE_BIND_POINT_GRAPHICS, pZero);
+    vkCmdDraw(secCb, 6, 3, 0, 1); /* all 3 instances -> offs[1]=TM, cols[1]=green */
+    vkEndCommandBuffer(secCb);
+
+    m13_begin_cb(&ctx);
+    vkCmdBeginRenderPass(ctx.cb, &(VkRenderPassBeginInfo){
+        VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, NULL, rp, fb, {{0,0},{64,64}}, 1, &cv
+    }, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+    vkCmdExecuteCommands(ctx.cb, 1, &secCb);
+    vkCmdEndRenderPass(ctx.cb);
+    vkCmdCopyImageToBuffer(ctx.cb, rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &bic);
+    m13_submit_wait(&ctx);
+    if (!(pTM[0]==0&&pTM[1]==255&&pTM[2]==0 && pTL[0]==0&&pTL[1]==0&&pTL[2]==0)) {
+        m13_fail(&ctx, "secondary CB divisor=0 firstInstance=1");
+    }
+    vkFreeCommandBuffers(ctx.dev, ctx.pool, 1, &secCb);
 
     vkDestroyPipeline(ctx.dev, pDual, NULL);
     vkDestroyPipeline(ctx.dev, p128, NULL);

@@ -58,6 +58,9 @@ typedef struct DivCb {
     VkDeviceSize boundOffs[32];
     VkPipeline curPipe;
     AllocExpSet *expSets;
+    VkCommandBuffer *execExpCbs;
+    uint32_t execExpCount;
+    uint32_t execExpCap;
     struct DivCb *next;
 } DivCb;
 
@@ -393,6 +396,7 @@ static void reset_div_cb_expansion(DivCb *dc) {
         __atomic_sub_fetch(&g_divExpPending, 1, __ATOMIC_RELEASE);
     }
     dc->expEnded = false; dc->expTaskCount = 0;
+    dc->execExpCount = 0;
     for (CbBlock *cb = dc->blocks; cb; cb = cb->next) cb->used = 0;
 }
 
@@ -723,6 +727,34 @@ void div_on_bind_vertex_buffers(VkCommandBuffer cb, uint32_t first, uint32_t cou
     }
 }
 
+void div_on_execute_commands(VkCommandBuffer primaryCb, uint32_t count, const VkCommandBuffer *pSecondary) {
+    if (!primaryCb || count == 0 || !pSecondary) return;
+    if (__atomic_load_n(&g_divExpPending, __ATOMIC_ACQUIRE) == 0) return;
+    DivCb *pdc = NULL;
+    for (uint32_t i = 0; i < count; i++) {
+        DivCb *sdc = find_dcb(pSecondary[i]);
+        if (!sdc || !sdc->expBegun || !sdc->expEnded || sdc->expTaskCount <= 0 || !sdc->expCb) continue;
+        if (!pdc) {
+            pdc = find_dcb(primaryCb);
+            if (!pdc) pdc = ensure_dcb(primaryCb, sdc->dev);
+            if (!pdc) return;
+        }
+        bool dup = false;
+        for (uint32_t j = 0; j < pdc->execExpCount; j++) {
+            if (pdc->execExpCbs[j] == sdc->expCb) { dup = true; break; }
+        }
+        if (dup) continue;
+        if (pdc->execExpCount >= pdc->execExpCap) {
+            uint32_t newCap = pdc->execExpCap ? pdc->execExpCap * 2u : 8u;
+            VkCommandBuffer *arr = (VkCommandBuffer *)realloc(pdc->execExpCbs, sizeof(VkCommandBuffer) * newCap);
+            if (!arr) return;
+            pdc->execExpCbs = arr;
+            pdc->execExpCap = newCap;
+        }
+        pdc->execExpCbs[pdc->execExpCount++] = sdc->expCb;
+    }
+}
+
 void div_CmdBindVertexBuffers(VkCommandBuffer cb, uint32_t first, uint32_t count, const VkBuffer *bufs, const VkDeviceSize *offs) {
     div_on_bind_vertex_buffers(cb, first, count, bufs, offs);
     wa_on_bind_vertex_buffers(cb, first, count, bufs, offs);
@@ -1024,7 +1056,7 @@ void div_on_allocate_cbs(VkDevice dev, VkCommandPool pool, const VkCommandBuffer
 void div_on_begin_cb(VkCommandBuffer cb) {
     if (__atomic_load_n(&g_divExpPending, __ATOMIC_ACQUIRE) == 0 && __atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) == 0) return;
     DivCb *dc = find_dcb(cb);
-    if (dc && (dc->expCb || dc->expSets || dc->blocks)) reset_div_cb_expansion(dc);
+    if (dc && (dc->expCb || dc->expSets || dc->blocks || dc->execExpCount > 0)) reset_div_cb_expansion(dc);
 }
 void div_on_end_cb(VkCommandBuffer cb) {
     if (__atomic_load_n(&g_divExpPending, __ATOMIC_ACQUIRE) == 0) return;
@@ -1056,6 +1088,7 @@ static void destroy_div_cb_node(DivCb *t) {
         r_fcb(t->dev, dd->cmdPool, 1, &t->expCb);
         pthread_mutex_unlock(&dd->poolLock);
     }
+    free(t->execExpCbs);
     free(t);
 }
 
@@ -1091,7 +1124,7 @@ void div_on_reset_command_pool(VkDevice dev, VkCommandPool pool) {
     }
     pthread_mutex_unlock(&g_dlock);
     for (int i = 0; i < nm; i++) {
-        if (matches[i]->expCb || matches[i]->expSets || matches[i]->blocks) {
+        if (matches[i]->expCb || matches[i]->expSets || matches[i]->blocks || matches[i]->execExpCount > 0) {
             reset_div_cb_expansion(matches[i]);
         }
     }
@@ -1177,6 +1210,7 @@ void div_on_destroy_device(VkDevice dev) {
         AllocExpSet *s = deadCbs->expSets;
         while (s) { AllocExpSet *snx = s->next; free(s); s = snx; }
         free_div_cb_blocks(dev, deadCbs);
+        free(deadCbs->execExpCbs);
         free(deadCbs);
         deadCbs = nx;
     }
@@ -1206,13 +1240,15 @@ VkResult div_QueueSubmit(VkQueue q, uint32_t count, const VkSubmitInfo *sis, VkF
     }
     if (!r_qs) return VK_ERROR_INITIALIZATION_FAILED;
     if (!sis || count == 0 || __atomic_load_n(&g_divExpPending, __ATOMIC_ACQUIRE) == 0) return r_qs(q, count, sis, f);
-    // check if any cb has recorded expCb
+    // check if any cb has recorded expCb or executed secondary CBs with expCb
     bool any = false;
     uint32_t extraTotal = 0;
     for (uint32_t s = 0; s < count; s++) {
         for (uint32_t j = 0; j < sis[s].commandBufferCount; j++) {
             DivCb *dc = find_dcb(sis[s].pCommandBuffers[j]);
-            if (dc && dc->expBegun && dc->expEnded && dc->expTaskCount > 0) { any = true; extraTotal++; }
+            if (!dc) continue;
+            if (dc->expBegun && dc->expEnded && dc->expTaskCount > 0) { any = true; extraTotal++; }
+            if (dc->execExpCount > 0) { any = true; extraTotal += dc->execExpCount; }
         }
     }
     if (!any) return r_qs(q, count, sis, f);
@@ -1227,7 +1263,10 @@ VkResult div_QueueSubmit(VkQueue q, uint32_t count, const VkSubmitInfo *sis, VkF
         for (uint32_t j = 0; j < sis[s].commandBufferCount; j++) {
             VkCommandBuffer appCb = sis[s].pCommandBuffers[j];
             DivCb *dc = find_dcb(appCb);
-            if (dc && dc->expBegun && dc->expEnded && dc->expTaskCount > 0) localCbs[s][nc++] = dc->expCb;
+            if (dc) {
+                for (uint32_t k = 0; k < dc->execExpCount; k++) localCbs[s][nc++] = dc->execExpCbs[k];
+                if (dc->expBegun && dc->expEnded && dc->expTaskCount > 0) localCbs[s][nc++] = dc->expCb;
+            }
             localCbs[s][nc++] = appCb;
         }
         localSis[s].commandBufferCount = nc;
@@ -1252,7 +1291,9 @@ VkResult div_QueueSubmit2(VkQueue q, uint32_t count, const VkSubmitInfo2 *sis, V
     for (uint32_t s = 0; s < count; s++) {
         for (uint32_t j = 0; j < sis[s].commandBufferInfoCount; j++) {
             DivCb *dc = find_dcb(sis[s].pCommandBufferInfos[j].commandBuffer);
-            if (dc && dc->expBegun && dc->expEnded && dc->expTaskCount > 0) { any = true; extraTotal++; }
+            if (!dc) continue;
+            if (dc->expBegun && dc->expEnded && dc->expTaskCount > 0) { any = true; extraTotal++; }
+            if (dc->execExpCount > 0) { any = true; extraTotal += dc->execExpCount; }
         }
     }
     if (!any) return r_qs2(q, count, sis, f);
@@ -1267,9 +1308,15 @@ VkResult div_QueueSubmit2(VkQueue q, uint32_t count, const VkSubmitInfo2 *sis, V
         for (uint32_t j = 0; j < sis[s].commandBufferInfoCount; j++) {
             VkCommandBufferSubmitInfo cbi = sis[s].pCommandBufferInfos[j];
             DivCb *dc = find_dcb(cbi.commandBuffer);
-            if (dc && dc->expBegun && dc->expEnded && dc->expTaskCount > 0) {
-                VkCommandBufferSubmitInfo eci = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, NULL, dc->expCb, 0 };
-                localCbi[s][nc++] = eci;
+            if (dc) {
+                for (uint32_t k = 0; k < dc->execExpCount; k++) {
+                    VkCommandBufferSubmitInfo eci = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, NULL, dc->execExpCbs[k], 0 };
+                    localCbi[s][nc++] = eci;
+                }
+                if (dc->expBegun && dc->expEnded && dc->expTaskCount > 0) {
+                    VkCommandBufferSubmitInfo eci = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, NULL, dc->expCb, 0 };
+                    localCbi[s][nc++] = eci;
+                }
             }
             localCbi[s][nc++] = cbi;
         }
