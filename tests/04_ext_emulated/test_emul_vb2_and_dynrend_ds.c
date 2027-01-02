@@ -37,8 +37,16 @@ int main(void) {
     M13_DP(&ctx, PFN_vkCmdSetViewport, vkCmdSetViewport);
     M13_DP(&ctx, PFN_vkCmdSetScissor, vkCmdSetScissor);
     M13_DP(&ctx, PFN_vkCmdDraw, vkCmdDraw);
+    M13_DP(&ctx, PFN_vkCmdClearAttachments, vkCmdClearAttachments);
+    M13_DP(&ctx, PFN_vkCmdClearColorImage, vkCmdClearColorImage);
     M13_DP(&ctx, PFN_vkCmdPipelineBarrier, vkCmdPipelineBarrier);
     M13_DP(&ctx, PFN_vkCmdCopyImageToBuffer, vkCmdCopyImageToBuffer);
+    M13_DP(&ctx, PFN_vkAllocateCommandBuffers, vkAllocateCommandBuffers);
+    M13_DP(&ctx, PFN_vkFreeCommandBuffers, vkFreeCommandBuffers);
+    M13_DP(&ctx, PFN_vkBeginCommandBuffer, vkBeginCommandBuffer);
+    M13_DP(&ctx, PFN_vkEndCommandBuffer, vkEndCommandBuffer);
+    M13_DP(&ctx, PFN_vkQueueSubmit, vkQueueSubmit);
+    M13_DP(&ctx, PFN_vkQueueWaitIdle, vkQueueWaitIdle);
 
     const uint32_t W = 16, H = 16;
     VkImage colImg, dsImg; VkDeviceMemory colM, dsM; VkImageView colV, dsV;
@@ -325,6 +333,116 @@ int main(void) {
     r = m13_submit_wait(&ctx);
     printf("[dynrend_ds case5b pDepth.imageView=NULL + S CLEAR] r=%d stencil=0x%02x expect 0x3c\n", r, px[0]);
     if (r != VK_SUCCESS || px[0] != 0x3cu) m13_fail(&ctx, "case5b BeginRendering NULL depth view dropped stencil");
+
+    /* ---- Bug 5d: Partial D/S binding (only pDepthAttachment bound on combined D24S8 image; stencil must stay 0x3c) ---- */
+    VkRenderingAttachmentInfo dLoadOnly = dAtt;
+    dLoadOnly.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    dLoadOnly.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    m13_begin_cb(&ctx);
+    barrier_img(vkCmdPipelineBarrier, ctx.cb, dsImg, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                VK_ACCESS_TRANSFER_READ_BIT,
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+    vkCmdBeginRenderingKHR(ctx.cb, &(VkRenderingInfo){
+        VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, {{0,0},{W,H}}, 1, 0, 0, NULL, &dLoadOnly, NULL
+    });
+    VkClearAttachment caDepth = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, { .depthStencil = { 0.25f, 0u } } };
+    VkClearRect crDepth = { { {0, 0}, {W, H} }, 0, 1 };
+    vkCmdClearAttachments(ctx.cb, 1, &caDepth, 1, &crDepth);
+    vkCmdEndRenderingKHR(ctx.cb);
+    barrier_img(vkCmdPipelineBarrier, ctx.cb, dsImg, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    vkCmdCopyImageToBuffer(ctx.cb, dsImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &bicSten);
+    r = m13_submit_wait(&ctx);
+    printf("[dynrend_ds case5d partial D-only preserves stencil] r=%d stencil=0x%02x expect 0x3c\n", r, px[0]);
+    if (r != VK_SUCCESS || px[0] != 0x3cu) m13_fail(&ctx, "case5d partial_binding_depth_stencil wiped unbound stencil");
+
+    /* ---- Bug 5e: SUSPENDING + RESUMING with unaligned renderArea & LOAD_OP_LOAD must not wipe outer partial tiles ---- */
+    const uint32_t SW = 256, SH = 256;
+    VkImage srImg; VkDeviceMemory srM; VkImageView srV;
+    if (m13_mk_img(&ctx, VK_FORMAT_R8G8B8A8_UNORM, SW, SH, VK_SAMPLE_COUNT_1_BIT, 1,
+                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                   VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_VIEW_TYPE_2D, &srImg, &srM, &srV) != 0) return 3;
+    VkBuffer srRb; VkDeviceMemory srRbM; uint8_t *srPx = NULL;
+    if (m13_mk_host_buf(&ctx, SW * SH * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &srRb, &srRbM, (void **)&srPx) != 0) return 3;
+    VkCommandBuffer srCbs[2] = {0};
+    vkAllocateCommandBuffers(ctx.dev, &(VkCommandBufferAllocateInfo){
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, ctx.pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2
+    }, srCbs);
+
+    VkRect2D srArea = { {111, 51}, {86, 42} }; /* x:[111..197), y:[51..93) — unaligned bottom tile [64..95] */
+    VkRenderingAttachmentInfo srAtt = {
+        VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, NULL, srV,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, 0, 0,
+        VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, {{{0}}}
+    };
+    VkCommandBufferBeginInfo cbbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(srCbs[0], &cbbi);
+    barrier_img(vkCmdPipelineBarrier, srCbs[0], srImg, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkClearColorValue bgCol = { .float32 = { 0.5f, 0.25f, 0.75f, 1.0f } };
+    VkImageSubresourceRange srRng = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    vkCmdClearColorImage(srCbs[0], srImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &bgCol, 1, &srRng);
+    barrier_img(vkCmdPipelineBarrier, srCbs[0], srImg, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    vkCmdBeginRenderingKHR(srCbs[0], &(VkRenderingInfo){
+        VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, VK_RENDERING_SUSPENDING_BIT, srArea, 1, 0, 1, &srAtt, NULL, NULL
+    });
+    VkClearAttachment caGrn = { VK_IMAGE_ASPECT_COLOR_BIT, 0, { .color = { .float32 = {0.0f, 1.0f, 0.0f, 1.0f} } } };
+    VkClearRect crGrn = { { {121, 61}, {20, 20} }, 0, 1 };
+    vkCmdClearAttachments(srCbs[0], 1, &caGrn, 1, &crGrn);
+    vkCmdEndRenderingKHR(srCbs[0]);
+    vkEndCommandBuffer(srCbs[0]);
+
+    vkBeginCommandBuffer(srCbs[1], &cbbi);
+    vkCmdBeginRenderingKHR(srCbs[1], &(VkRenderingInfo){
+        VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, VK_RENDERING_RESUMING_BIT, srArea, 1, 0, 1, &srAtt, NULL, NULL
+    });
+    VkClearAttachment caBlu = { VK_IMAGE_ASPECT_COLOR_BIT, 0, { .color = { .float32 = {0.0f, 0.0f, 1.0f, 1.0f} } } };
+    VkClearRect crBlu = { { {126, 66}, {10, 10} }, 0, 1 };
+    vkCmdClearAttachments(srCbs[1], 1, &caBlu, 1, &crBlu);
+    vkCmdEndRenderingKHR(srCbs[1]);
+    barrier_img(vkCmdPipelineBarrier, srCbs[1], srImg, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy bicSr = { 0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}, {0,0,0}, {SW,SH,1} };
+    vkCmdCopyImageToBuffer(srCbs[1], srImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, srRb, 1, &bicSr);
+    vkEndCommandBuffer(srCbs[1]);
+
+    r = vkQueueSubmit(ctx.q, 1, &(VkSubmitInfo){
+        VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 2, srCbs, 0, NULL
+    }, VK_NULL_HANDLE);
+    if (r == VK_SUCCESS) r = vkQueueWaitIdle(ctx.q);
+    uint32_t badOuter = 0;
+    for (uint32_t y = 0; y < SH; y++) {
+        for (uint32_t x = 0; x < SW; x++) {
+            if ((int32_t)x >= srArea.offset.x && x < (uint32_t)srArea.offset.x + srArea.extent.width &&
+                (int32_t)y >= srArea.offset.y && y < (uint32_t)srArea.offset.y + srArea.extent.height) continue;
+            const uint8_t *sp = &srPx[(y * SW + x) * 4];
+            if (sp[0] < 120 || sp[0] > 135 || sp[1] < 58 || sp[1] > 70 || sp[2] < 185 || sp[2] > 198 || sp[3] != 255) {
+                badOuter++;
+            }
+        }
+    }
+    const uint8_t *pGrn = &srPx[(62 * SW + 122) * 4];
+    const uint8_t *pBlu = &srPx[(68 * SW + 128) * 4];
+    printf("[dynrend case5e SUSP+RES unaligned LOAD] r=%d badOuter=%u grn=(%u,%u,%u) blu=(%u,%u,%u)\n",
+           r, badOuter, pGrn[0], pGrn[1], pGrn[2], pBlu[0], pBlu[1], pBlu[2]);
+    if (r != VK_SUCCESS || badOuter != 0 ||
+        pGrn[0] != 0 || pGrn[1] != 255 || pGrn[2] != 0 ||
+        pBlu[0] != 0 || pBlu[1] != 0 || pBlu[2] != 255) {
+        m13_fail(&ctx, "case5e SUSPENDING/RESUMING unaligned renderArea partial tile wipe");
+    }
+    vkFreeCommandBuffers(ctx.dev, ctx.pool, 2, srCbs);
 
     vkDestroyPipeline(ctx.dev, pipeDyn, NULL);
     vkDestroyPipeline(ctx.dev, pipeStat, NULL);

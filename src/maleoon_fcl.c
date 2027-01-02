@@ -963,7 +963,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_BeginCommandBuffer(VkCommandBuffer cb,
     }
     div_on_begin_cb(cb);
     wa_on_begin_cb(cb, bi ? bi->flags : 0);
-    return real_BeginCommandBuffer ? real_BeginCommandBuffer(cb, bi) : VK_ERROR_INITIALIZATION_FAILED;
+    VkCommandBufferBeginInfo localBi;
+    VkCommandBufferInheritanceInfo localInh;
+    VkCommandBufferInheritanceRenderingInfo localInhRend;
+    const VkCommandBufferBeginInfo *useBi =
+        wa_sanitize_begin_cb_info(bi, &localBi, &localInh, &localInhRend) ? &localBi : bi;
+    return real_BeginCommandBuffer ? real_BeginCommandBuffer(cb, useBi) : VK_ERROR_INITIALIZATION_FAILED;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL m13_ResetCommandBuffer(VkCommandBuffer cb, VkCommandBufferResetFlags flags) {

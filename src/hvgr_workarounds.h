@@ -26,8 +26,14 @@
  *          when vkCmdBindPipeline re-binds the same pipeline (vendor early-returns
  *          at 0xe86c4).
  *   Bug 5: vkCmdBeginRendering ignores pStencilAttachment->clearValue.stencil /
- *          resolveMode when pDepthAttachment != NULL, and drops stencil when
- *          pDepthAttachment->imageView == VK_NULL_HANDLE.
+ *          resolveMode when pDepthAttachment != NULL, drops stencil when
+ *          pDepthAttachment->imageView == VK_NULL_HANDLE, wipes the unbound
+ *          aspect of a combined depth/stencil view when only depth or only
+ *          stencil is attached, and corrupts partial hardware tiles outside an
+ *          unaligned renderArea to (0,0,0,0) when SUSPENDING/RESUMING is used
+ *          with LOAD_OP_LOAD (fixed by splitting suspended/resumed dynamic
+ *          rendering passes into independent passes + barrier;
+ *          M13_NO_SUSPEND_SPLIT=1 disables).
  *   Bug 6: vkCmdWaitEvents2 drops image barriers 0..N-2, omits srcStageMask for
  *          memory/buffer barriers, and skips wait when dstStageMask == 0; vendor
  *          event wait (0x388e9c) also skips waiting if SetEvent2 (tag 2) is paired
@@ -49,6 +55,12 @@ PFN_vkVoidFunction wa_GetDeviceProcAddr(VkDevice dev, const char *name);
 
 /* Pure read-only-pNext sanitizer for VkDescriptorSetLayoutCreateInfo (Bug 8). */
 bool wa_sanitize_dsl_create_info(VkDescriptorSetLayoutCreateInfo *local);
+
+/* Pure read-only-pNext sanitizer for VkCommandBufferBeginInfo inheritance flags (Bug 5e). */
+bool wa_sanitize_begin_cb_info(const VkCommandBufferBeginInfo *orig,
+                               VkCommandBufferBeginInfo *outBi,
+                               VkCommandBufferInheritanceInfo *outInh,
+                               VkCommandBufferInheritanceRenderingInfo *outInhRend);
 
 /* Resource & lifecycle hooks called by maleoon_fcl.c and divisor_emul.c */
 void wa_on_create_render_pass(VkDevice dev, const VkRenderPassCreateInfo *ci, VkRenderPass rp);
