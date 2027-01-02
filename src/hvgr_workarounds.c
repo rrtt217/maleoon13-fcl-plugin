@@ -74,6 +74,85 @@ static volatile uint32_t g_waIndirectBufCount = 0;  /* Live VK_BUFFER_USAGE_INDI
 static int g_waNoEmptyRpFix = -1;
 static int g_waNoGsIndFix = -1;
 static int g_waNoGsIndDirect = -1;
+static int g_waNoDslFix = -1;
+
+static bool wa_dsl_fix_enabled(void) {
+    int v = __atomic_load_n(&g_waNoDslFix, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *e = getenv("M13_NO_DSL_FIX");
+        v = (e && e[0] == '1') ? 1 : 0;
+        __atomic_store_n(&g_waNoDslFix, v, __ATOMIC_RELAXED);
+    }
+    return v == 0;
+}
+
+static inline bool wa_bfci_is_invalid(const VkDescriptorSetLayoutBindingFlagsCreateInfo *bf,
+                                      uint32_t layoutBindingCount) {
+    return layoutBindingCount == 0 || bf->bindingCount == 0 || bf->pBindingFlags == NULL;
+}
+
+bool wa_sanitize_dsl_create_info(VkDescriptorSetLayoutCreateInfo *local) {
+    if (!local || !wa_dsl_fix_enabled()) return false;
+    bool modified = false;
+
+    /* Clear non-NULL dangling pBindings (e.g. Rust NonNull::dangling() = 0x8) when bindingCount == 0 */
+    if (local->bindingCount == 0 && local->pBindings != NULL) {
+        local->pBindings = NULL;
+        modified = true;
+    }
+
+    /*
+     * Vendor vkCreateDescriptorSetLayout (0x13e590) only inspects the first
+     * VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO node in pNext:
+     *   - Bug 8A: when bfci->bindingCount == 0 && pBindingFlags != NULL, copy_binding_flags
+     *     (0x2ccf9c) returns without zeroing out->pBindingFlags -> free(uninit garbage) at 0x13e3e0.
+     *   - Bug 8B: when layout bindingCount > 0 && (bfci->bindingCount == 0 || pBindingFlags == NULL),
+     *     add_binding (0x13ea24) unconditionally reads pBindingFlags[i] -> SIGSEGV.
+     * Strip any such BindingFlags node without mutating caller's const pNext structs.
+     */
+    const VkBaseInStructure *pn = (const VkBaseInStructure *)local->pNext;
+    uint32_t steps = 0;
+    while (pn && steps < 64u) {
+        steps++;
+        if (pn->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO) {
+            const VkDescriptorSetLayoutBindingFlagsCreateInfo *bf =
+                (const VkDescriptorSetLayoutBindingFlagsCreateInfo *)pn;
+            if (wa_bfci_is_invalid(bf, local->bindingCount)) {
+                local->pNext = pn->pNext;
+                pn = pn->pNext;
+                modified = true;
+                continue;
+            }
+            /* First BindingFlags node is valid and non-empty; vendor stops at the first match. */
+            break;
+        }
+        /* Deeper walk without mutating earlier caller structs (vendor reads no other sType here). */
+        const VkBaseInStructure *cur = pn->pNext;
+        while (cur && steps < 64u) {
+            steps++;
+            if (cur->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO) {
+                const VkDescriptorSetLayoutBindingFlagsCreateInfo *bf =
+                    (const VkDescriptorSetLayoutBindingFlagsCreateInfo *)cur;
+                if (wa_bfci_is_invalid(bf, local->bindingCount)) {
+                    local->pNext = cur->pNext;
+                    pn = cur->pNext;
+                    modified = true;
+                    goto recheck_head;
+                }
+                break;
+            }
+            cur = cur->pNext;
+        }
+        break;
+recheck_head:
+        ;
+    }
+
+    if (modified) {
+        __sync_fetch_and_add(&g_m13_stats[23], 1);
+    }
+    return modified;
+}
 
 static bool wa_empty_rp_fix_enabled(void) {
     int v = __atomic_load_n(&g_waNoEmptyRpFix, __ATOMIC_RELAXED);

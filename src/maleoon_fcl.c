@@ -19,6 +19,7 @@
 #include "fmt_sub.h"
 #include "async_present.h"
 #include "vendor_loader.h"
+#include "spv_ac_merge.h"
 #include "spv_struct_split.h"
 #include "hvgr_workarounds.h"
 
@@ -135,6 +136,8 @@ void m13_stat_tick(void) {
     uint32_t emptyRpFix = __sync_lock_test_and_set(&g_m13_stats[19], 0);
     uint32_t gsIndSplit = __sync_lock_test_and_set(&g_m13_stats[20], 0);
     uint32_t gsIndDir = __sync_lock_test_and_set(&g_m13_stats[21], 0);
+    uint32_t spvAcMerge = __sync_lock_test_and_set(&g_m13_stats[22], 0);
+    uint32_t dslFix = __sync_lock_test_and_set(&g_m13_stats[23], 0);
     pthread_mutex_unlock(&statLock);
     time_t wt = time(NULL);
     struct tm tmv;
@@ -142,8 +145,8 @@ void m13_stat_tick(void) {
     char ts[16]; strftime(ts, sizeof(ts), "%H:%M:%S", &tmv);
     char b[512];
     int n = snprintf(b, sizeof(b),
-        "[m13-stat %s +%lds] push(calls=%u w=%u reemit=%u reset=%u err=%u) bindDS=%u draws(d=%u idx=%u ind=%u iind=%u) divExp(d=%u i=%u miss=%u) pipeErr=%u submit=%u fmtSubst=%u spvSplit=%u emptyRp=%u gsDir=%u gsInd=%u syncPres=%u\n",
-        ts, dt, v[0], v[1], v[2], v[3], v[5], v[4], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], spvSplit, emptyRpFix, gsIndDir, gsIndSplit, syncPres);
+        "[m13-stat %s +%lds] push(calls=%u w=%u reemit=%u reset=%u err=%u) bindDS=%u draws(d=%u idx=%u ind=%u iind=%u) divExp(d=%u i=%u miss=%u) pipeErr=%u submit=%u fmtSubst=%u spvAc=%u spvSplit=%u dslFix=%u emptyRp=%u gsDir=%u gsInd=%u syncPres=%u\n",
+        ts, dt, v[0], v[1], v[2], v[3], v[5], v[4], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], spvAcMerge, spvSplit, dslFix, emptyRpFix, gsIndDir, gsIndSplit, syncPres);
     write(2, b, n);
 }
 
@@ -374,9 +377,11 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL m13_GetDeviceProcAddr(VkDevice d
 
 static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateDescriptorSetLayout(VkDevice dev, const VkDescriptorSetLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorSetLayout *out) {
     init_dev_funcs(dev);
+    if (!ci) return real_CreateDescriptorSetLayout(dev, ci, a, out);
     VkDescriptorSetLayoutCreateInfo local = *ci;
     bool isPush = (ci->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) != 0;
     local.flags = ci->flags & ~(VkDescriptorSetLayoutCreateFlags)VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    wa_sanitize_dsl_create_info(&local);
     VkResult r = real_CreateDescriptorSetLayout(dev, &local, a, out);
     if (r == VK_SUCCESS && out && *out && isPush) {
         pthread_mutex_lock(&g_lock);
@@ -415,9 +420,11 @@ static VKAPI_ATTR void VKAPI_CALL m13_DestroyDescriptorSetLayout(VkDevice dev, V
 static void VKAPI_CALL m13_GetDescriptorSetLayoutSupport(VkDevice dev, const VkDescriptorSetLayoutCreateInfo *ci, VkDescriptorSetLayoutSupport *sup) {
     init_dev_funcs(dev);
     if (!real_GetDescriptorSetLayoutSupport) return;
+    if (!ci) { real_GetDescriptorSetLayoutSupport(dev, ci, sup); return; }
     VkDescriptorSetLayoutCreateInfo local = *ci;
     bool isPush = (ci->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) != 0;
     local.flags = ci->flags & ~(VkDescriptorSetLayoutCreateFlags)VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    wa_sanitize_dsl_create_info(&local);
     real_GetDescriptorSetLayoutSupport(dev, &local, sup);
     if (isPush) sup->supported = VK_TRUE;
 }
@@ -1447,25 +1454,57 @@ static VKAPI_ATTR VkResult VKAPI_CALL m13_GetQueryPoolResults(
 
 static VKAPI_ATTR VkResult VKAPI_CALL m13_CreateShaderModule(VkDevice dev, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *out) {
     init_dev_funcs(dev);
-    static int g_spvSplitInit = 0;
+    static int g_spvEnvInit = 0;
+    static int g_spvAcMergeDisable = 0;
     static int g_spvSplitDisable = 0;
-    if (!g_spvSplitInit) {
-        const char *env = getenv("M13_NO_SPV_STRUCT_SPLIT");
-        g_spvSplitDisable = (env && env[0] == '1') ? 1 : 0;
-        g_spvSplitInit = 1;
+    if (!__atomic_load_n(&g_spvEnvInit, __ATOMIC_ACQUIRE)) {
+        const char *envAc = getenv("M13_NO_SPV_AC_MERGE");
+        g_spvAcMergeDisable = (envAc && envAc[0] == '1') ? 1 : 0;
+        const char *envSp = getenv("M13_NO_SPV_STRUCT_SPLIT");
+        g_spvSplitDisable = (envSp && envSp[0] == '1') ? 1 : 0;
+        __atomic_store_n(&g_spvEnvInit, 1, __ATOMIC_RELEASE);
     }
 
     VkShaderModuleCreateInfo local;
     const VkShaderModuleCreateInfo *useCi = ci;
     uint32_t *patchedCode = NULL;
     size_t patchedSize = 0;
-    if (!g_spvSplitDisable && ci && ci->pCode && ci->codeSize >= 20) {
-        if (m13_spv_split_large_structs(ci->pCode, ci->codeSize, &patchedCode, &patchedSize)) {
+    if (ci && ci->pCode && ci->codeSize >= 20) {
+        const uint32_t *curCode = ci->pCode;
+        size_t curSize = ci->codeSize;
+
+        /* Pass 1: flatten chained OpAccessChain / OpInBoundsAccessChain (fixes Bisheng OpAtomic* crash) */
+        if (!g_spvAcMergeDisable) {
+            uint32_t *mergedCode = NULL;
+            size_t mergedSize = 0;
+            if (m13_spv_combine_access_chains(curCode, curSize, &mergedCode, &mergedSize)) {
+                patchedCode = mergedCode;
+                patchedSize = mergedSize;
+                curCode = mergedCode;
+                curSize = mergedSize;
+                __sync_fetch_and_add(&g_m13_stats[22], 1);
+            }
+        }
+
+        /* Pass 2: split >256-member Block/BufferBlock structs (fixes Bisheng Offset drop) */
+        if (!g_spvSplitDisable) {
+            uint32_t *splitCode = NULL;
+            size_t splitSize = 0;
+            if (m13_spv_split_large_structs(curCode, curSize, &splitCode, &splitSize)) {
+                free(patchedCode);
+                patchedCode = splitCode;
+                patchedSize = splitSize;
+                curCode = splitCode;
+                curSize = splitSize;
+                __sync_fetch_and_add(&g_m13_stats[18], 1);
+            }
+        }
+
+        if (patchedCode) {
             local = *ci;
             local.pCode = patchedCode;
             local.codeSize = patchedSize;
             useCi = &local;
-            __sync_fetch_and_add(&g_m13_stats[18], 1);
         }
     }
 

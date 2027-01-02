@@ -26,10 +26,19 @@
  *   Bug 7: vkCmdPipelineBarrier2 drops image barrier access/QFOT/subresource fields
  *          and ignores 64-bit AccessFlags2 bits; vkCmdPipelineBarrier early-returns
  *          on VK_PIPELINE_STAGE_NONE (0).
+ *   Bug 8: vkCreateDescriptorSetLayout (0x13e110) allocates uninitialized 16B
+ *          BindingFlags storage (0x13e5ec) and skips writing pBindingFlags when
+ *          bfci->bindingCount == 0 && pBindingFlags != NULL (e.g. Rust/wgpu 0x4),
+ *          causing free(garbage) at 0x13e3e0; and when ci->bindingCount > 0 with
+ *          bfci->bindingCount == 0 (or pBindingFlags == NULL), add_binding
+ *          (0x13ea24) unconditionally dereferences pBindingFlags[i] (SIGSEGV).
  */
 
 void wa_init(PFN_vkGetDeviceProcAddr realGdpa, VkDevice dev);
 PFN_vkVoidFunction wa_GetDeviceProcAddr(VkDevice dev, const char *name);
+
+/* Pure read-only-pNext sanitizer for VkDescriptorSetLayoutCreateInfo (Bug 8). */
+bool wa_sanitize_dsl_create_info(VkDescriptorSetLayoutCreateInfo *local);
 
 /* Resource & lifecycle hooks called by maleoon_fcl.c and divisor_emul.c */
 void wa_on_create_render_pass(VkDevice dev, const VkRenderPassCreateInfo *ci, VkRenderPass rp);
