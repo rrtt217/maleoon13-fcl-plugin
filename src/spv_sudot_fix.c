@@ -18,6 +18,7 @@
 #define SPV_OP_ULESS_THAN       176u
 #define SPV_OP_SGE              175u
 #define SPV_OP_SHR_ARITH        195u
+#define SPV_OP_SHL              196u
 #define SPV_OP_BITWISE_AND      199u
 #define SPV_OP_SUDOT            4452u
 #define SPV_OP_SUDOT_ACCSAT     4455u
@@ -137,10 +138,10 @@ static bool spv_op_cannot_be_typed_value(uint32_t op) {
 typedef struct {
     uint32_t resType;
     bool needSat;
-    uint32_t cMask;
+    uint32_t c16;
+    uint32_t c31;
     uint32_t cZero;
     uint32_t cOne;
-    uint32_t c31;
     uint32_t cMax;
     uint32_t cMin;
 } ResTypeConsts;
@@ -272,11 +273,11 @@ bool m13_spv_lower_sudot_i16(const uint32_t *words, size_t size_bytes,
         emitBoolType = true;
     }
     for (uint32_t r = 0; r < rtcCount; r++) {
-        rtcs[r].cMask = nextId++;
+        rtcs[r].c16 = nextId++;
+        rtcs[r].c31 = nextId++;
         if (rtcs[r].needSat) {
             rtcs[r].cZero = nextId++;
             rtcs[r].cOne  = nextId++;
-            rtcs[r].c31   = nextId++;
             rtcs[r].cMax  = nextId++;
             rtcs[r].cMin  = nextId++;
         }
@@ -298,11 +299,11 @@ bool m13_spv_lower_sudot_i16(const uint32_t *words, size_t size_bytes,
             }
             for (uint32_t r = 0; r < rtcCount; r++) {
                 uint32_t rt = rtcs[r].resType;
-                sb_push(&out, spv_hdr(4u, SPV_OP_CONSTANT)); sb_push(&out, rt); sb_push(&out, rtcs[r].cMask); sb_push(&out, 0x0000ffffu);
+                sb_push(&out, spv_hdr(4u, SPV_OP_CONSTANT)); sb_push(&out, rt); sb_push(&out, rtcs[r].c16); sb_push(&out, 16u);
+                sb_push(&out, spv_hdr(4u, SPV_OP_CONSTANT)); sb_push(&out, rt); sb_push(&out, rtcs[r].c31); sb_push(&out, 31u);
                 if (rtcs[r].needSat) {
                     sb_push(&out, spv_hdr(4u, SPV_OP_CONSTANT)); sb_push(&out, rt); sb_push(&out, rtcs[r].cZero); sb_push(&out, 0u);
                     sb_push(&out, spv_hdr(4u, SPV_OP_CONSTANT)); sb_push(&out, rt); sb_push(&out, rtcs[r].cOne);  sb_push(&out, 1u);
-                    sb_push(&out, spv_hdr(4u, SPV_OP_CONSTANT)); sb_push(&out, rt); sb_push(&out, rtcs[r].c31);   sb_push(&out, 31u);
                     sb_push(&out, spv_hdr(4u, SPV_OP_CONSTANT)); sb_push(&out, rt); sb_push(&out, rtcs[r].cMax);  sb_push(&out, 0x7fffffffu);
                     sb_push(&out, spv_hdr(4u, SPV_OP_CONSTANT)); sb_push(&out, rt); sb_push(&out, rtcs[r].cMin);  sb_push(&out, 0x80000000u);
                 }
@@ -319,19 +320,41 @@ bool m13_spv_lower_sudot_i16(const uint32_t *words, size_t size_bytes,
 
             uint32_t prods[4] = {0};
             for (uint32_t k = 0; k < compCount; k++) {
-                uint32_t e1 = nextId++;
-                uint32_t e2 = nextId++;
-                uint32_t s1 = nextId++;
-                uint32_t s2 = nextId++;
-                uint32_t u2 = nextId++;
-                uint32_t pk = nextId++;
+                /*
+                 * BiSheng LLVM ISel miscompiles mul(sext(i16), zext(i16)) into signed*signed SMUL16.
+                 * Compute exact sext(v1[k]) * zext(v2[k]) using only signed*signed multiply + shift:
+                 *   zext(b) = sext(b) + ((sext(b) < 0) ? 65536 : 0)
+                 *   sext(a) * zext(b) = sext(a) * sext(b) + ((sext(a) & (sext(b) >>a 31)) << 16)
+                 * Since sext(a)*zext(b) in [-2147450880, +2147385345] fits strictly in signed i32,
+                 * the 32-bit two's-complement sum is bit-exact for all (a, b).
+                 */
+                uint32_t e1    = nextId++;
+                uint32_t e2    = nextId++;
+                uint32_t raw1  = nextId++;
+                uint32_t raw2  = nextId++;
+                uint32_t sh1   = nextId++;
+                uint32_t s1    = nextId++;
+                uint32_t sh2   = nextId++;
+                uint32_t s2    = nextId++;
+                uint32_t pss   = nextId++;
+                uint32_t sign2 = nextId++;
+                uint32_t ms1   = nextId++;
+                uint32_t corr  = nextId++;
+                uint32_t pk    = nextId++;
 
-                sb_push(&out, spv_hdr(5u, SPV_OP_COMPOSITE_EXT)); sb_push(&out, e1Type);  sb_push(&out, e1); sb_push(&out, v1); sb_push(&out, k);
-                sb_push(&out, spv_hdr(5u, SPV_OP_COMPOSITE_EXT)); sb_push(&out, e2Type);  sb_push(&out, e2); sb_push(&out, v2); sb_push(&out, k);
-                sb_push(&out, spv_hdr(4u, SPV_OP_SCONVERT));      sb_push(&out, resType); sb_push(&out, s1); sb_push(&out, e1);
-                sb_push(&out, spv_hdr(4u, SPV_OP_SCONVERT));      sb_push(&out, resType); sb_push(&out, s2); sb_push(&out, e2);
-                sb_push(&out, spv_hdr(5u, SPV_OP_BITWISE_AND));   sb_push(&out, resType); sb_push(&out, u2); sb_push(&out, s2); sb_push(&out, rc->cMask);
-                sb_push(&out, spv_hdr(5u, SPV_OP_IMUL));          sb_push(&out, resType); sb_push(&out, pk); sb_push(&out, s1); sb_push(&out, u2);
+                sb_push(&out, spv_hdr(5u, SPV_OP_COMPOSITE_EXT)); sb_push(&out, e1Type);  sb_push(&out, e1);    sb_push(&out, v1);    sb_push(&out, k);
+                sb_push(&out, spv_hdr(5u, SPV_OP_COMPOSITE_EXT)); sb_push(&out, e2Type);  sb_push(&out, e2);    sb_push(&out, v2);    sb_push(&out, k);
+                sb_push(&out, spv_hdr(4u, SPV_OP_SCONVERT));      sb_push(&out, resType); sb_push(&out, raw1);  sb_push(&out, e1);
+                sb_push(&out, spv_hdr(4u, SPV_OP_SCONVERT));      sb_push(&out, resType); sb_push(&out, raw2);  sb_push(&out, e2);
+                sb_push(&out, spv_hdr(5u, SPV_OP_SHL));           sb_push(&out, resType); sb_push(&out, sh1);   sb_push(&out, raw1);  sb_push(&out, rc->c16);
+                sb_push(&out, spv_hdr(5u, SPV_OP_SHR_ARITH));     sb_push(&out, resType); sb_push(&out, s1);    sb_push(&out, sh1);   sb_push(&out, rc->c16);
+                sb_push(&out, spv_hdr(5u, SPV_OP_SHL));           sb_push(&out, resType); sb_push(&out, sh2);   sb_push(&out, raw2);  sb_push(&out, rc->c16);
+                sb_push(&out, spv_hdr(5u, SPV_OP_SHR_ARITH));     sb_push(&out, resType); sb_push(&out, s2);    sb_push(&out, sh2);   sb_push(&out, rc->c16);
+                sb_push(&out, spv_hdr(5u, SPV_OP_IMUL));          sb_push(&out, resType); sb_push(&out, pss);   sb_push(&out, s1);    sb_push(&out, s2);
+                sb_push(&out, spv_hdr(5u, SPV_OP_SHR_ARITH));     sb_push(&out, resType); sb_push(&out, sign2); sb_push(&out, s2);    sb_push(&out, rc->c31);
+                sb_push(&out, spv_hdr(5u, SPV_OP_BITWISE_AND));   sb_push(&out, resType); sb_push(&out, ms1);   sb_push(&out, s1);    sb_push(&out, sign2);
+                sb_push(&out, spv_hdr(5u, SPV_OP_SHL));           sb_push(&out, resType); sb_push(&out, corr);  sb_push(&out, ms1);   sb_push(&out, rc->c16);
+                sb_push(&out, spv_hdr(5u, SPV_OP_IADD));          sb_push(&out, resType); sb_push(&out, pk);    sb_push(&out, pss);   sb_push(&out, corr);
                 prods[k] = pk;
             }
 
