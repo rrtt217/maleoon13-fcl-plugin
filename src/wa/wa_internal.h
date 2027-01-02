@@ -8,11 +8,12 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
+#include "m13_common.h"
 #include "hvgr_workarounds.h"
 #include "divisor_emul.h"
 #include "fmt_sub.h"
 
-#define WA_BUCKETS 256u
+#define WA_BUCKETS M13_BUCKETS
 #define WA_MAX_VB_SLOTS 16u
 #define WA_MAX_DYN_COLORS 16u
 #define WA_MAX_DYN_PIPE_CACHE 64u
@@ -21,9 +22,7 @@
 #define WA_MAX_STRIDE_VARIANTS 64u
 
 static inline uint32_t wa_bucket(uint64_t h) {
-    h ^= h >> 17;
-    h *= 0xed5ad4bbULL;
-    return (uint32_t)((h ^ (h >> 11)) & (WA_BUCKETS - 1u));
+    return m13_bucket(h);
 }
 
 /* =========================================================================

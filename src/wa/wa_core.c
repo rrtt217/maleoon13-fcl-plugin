@@ -450,7 +450,7 @@ recheck_head:
     }
 
     if (modified) {
-        __sync_fetch_and_add(&g_m13_stats[23], 1);
+        m13_inc_stat(M13_STAT_DSL_FIX);
     }
     return modified;
 }

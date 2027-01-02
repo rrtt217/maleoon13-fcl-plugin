@@ -564,7 +564,7 @@ static bool wa_try_emit_gs_indirect_as_direct(VkCommandBuffer cb, VkBuffer buffe
     if (emittedAny && __atomic_load_n(&g_waActiveRiskRpCount, __ATOMIC_ACQUIRE) > 0) {
         wa_on_draw(cb, true);
     }
-    __sync_fetch_and_add(&g_m13_stats[21], 1);
+    m13_inc_stat(M13_STAT_GS_IND_DIR);
     return true;
 }
 
@@ -588,7 +588,7 @@ void wa_emit_draw_indirect(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize off
                 wa_on_draw(cb, true);
             }
             if (drawCount > 1 && c->curPipeIsGsNoTs && wa_gs_ind_fix_enabled()) {
-                __sync_fetch_and_add(&g_m13_stats[20], 1);
+                m13_inc_stat(M13_STAT_GS_IND_SPLIT);
                 for (uint32_t i = 0; i < drawCount; i++) {
                     VkDeviceSize off = offset + (VkDeviceSize)i * (VkDeviceSize)stride;
                     if (indexed) {

@@ -97,5 +97,3 @@ void wa_emit_draw_indirect_count(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSi
 /* Deferred handle destruction support for lazy dynamic-stride pipeline specialization */
 bool wa_defer_destroy_shader_module(VkDevice dev, VkShaderModule mod);
 bool wa_defer_destroy_pipeline_layout(VkDevice dev, VkPipelineLayout pl);
-
-extern uint32_t g_m13_stats[24];

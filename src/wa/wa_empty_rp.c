@@ -473,7 +473,7 @@ bool wa_emit_empty_rp_dummy_draw(WaCb *c) {
         g_waProcs.CmdSetScissor(c->cb, 0, 1, &sc);
     }
     g_waProcs.CmdDraw(c->cb, 3, 1, 0, 0);
-    __sync_fetch_and_add(&g_m13_stats[19], 1);
+    m13_inc_stat(M13_STAT_EMPTY_RP);
     return true;
 }
 

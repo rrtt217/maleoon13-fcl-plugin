@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
+#include "m13_common.h"
 #include "divisor_spv.h"
 #include "divisor_emul.h"
 #include "fmt_sub.h"
@@ -86,11 +87,9 @@ typedef struct DevDiv {
     struct DevDiv *next;
 } DevDiv;
 
-#define DIV_BUCKETS 256u
+#define DIV_BUCKETS M13_BUCKETS
 static inline uint32_t div_bucket(uint64_t h) {
-    h ^= h >> 17;
-    h *= 0xed5ad4bbULL;
-    return (uint32_t)((h ^ (h >> 11)) & (DIV_BUCKETS - 1u));
+    return m13_bucket(h);
 }
 
 static PipeDiv *g_pipes[DIV_BUCKETS] = {0};
@@ -593,7 +592,7 @@ VkResult div_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32
     }
 
     VkResult r = r_cgp(dev, cache, n, (anyDiv || anyPipeFmt) ? localCis : cis, a, out);
-    if (r < 0) __sync_fetch_and_add(&g_m13_stats[13], 1);
+    if (r < 0) m13_inc_stat(M13_STAT_PIPE_ERR);
     if (r >= VK_SUCCESS && out) {
         wa_on_create_graphics_pipelines(dev, n, cis, out);
     }
@@ -870,7 +869,7 @@ static void record_direct_draw(VkCommandBuffer cb, uint32_t instanceCount, uint3
     wa_prepare_draw(cb);
     wa_on_draw(cb, (indexed ? indexCount : vertexCount) > 0 && instanceCount > 0);
     if (__atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) == 0 && r_cd && r_cdi) {
-        __sync_fetch_and_add(&g_m13_stats[indexed ? 7 : 6], 1);
+        m13_inc_stat(indexed ? M13_STAT_DRAW_IDX : M13_STAT_DRAW);
         if (indexed) r_cdi(cb, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
         else r_cd(cb, vertexCount, instanceCount, firstVertex, firstInstance);
         return;
@@ -883,7 +882,7 @@ static void record_direct_draw(VkCommandBuffer cb, uint32_t instanceCount, uint3
     VkPipeline fallbackPipe = VK_NULL_HANDLE;
     bool hwDiv = false;
     int ruleCount = (dc && dc->curPipe) ? copy_pipe_div_info(dc->curPipe, rules, &fallbackPipe, &hwDiv) : 0;
-    if (dc) __sync_fetch_and_add(&g_m13_stats[indexed ? 7 : 6], 1);
+    if (dc) m13_inc_stat(indexed ? M13_STAT_DRAW_IDX : M13_STAT_DRAW);
 
     /* Fast path: no divisor rules, or HW-supported divisor with firstInstance == 0 (0 compute, 0 barrier!) */
     if (ruleCount == 0 || !dc || (hwDiv && firstInstance == 0)) {
@@ -905,7 +904,7 @@ static void record_direct_draw(VkCommandBuffer cb, uint32_t instanceCount, uint3
         for (int k = 0; k < ruleCount; k++) {
             DivRule *rl = &rules[k];
             uint32_t b = rl->binding;
-            if (b >= 32 || !dc->boundBufs[b] || (rl->stride % 4) != 0) { __sync_fetch_and_add(&g_m13_stats[12], 1); continue; }
+            if (b >= 32 || !dc->boundBufs[b] || (rl->stride % 4) != 0) { m13_inc_stat(M13_STAT_DIV_MISS); continue; }
             VkBuffer bOut = VK_NULL_HANDLE; VkDeviceSize oOut = 0;
             if (do_expansion_for_binding(dev, dc, dd, rl, 0, (uint32_t)(dc->boundOffs[b] & 0xffffffffu), 0, VK_NULL_HANDLE, 0, 0, 1, VK_NULL_HANDLE, 0, firstInstance, instanceCount, &oOut, &bOut)) {
                 r_cbvb(cb, b, 1, &bOut, &oOut);
@@ -922,7 +921,7 @@ static void record_direct_draw(VkCommandBuffer cb, uint32_t instanceCount, uint3
                 r_cbp(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, fallbackPipe);
                 swappedPipe = true;
             }
-            __sync_fetch_and_add(&g_m13_stats[10], 1);
+            m13_inc_stat(M13_STAT_DIV_EXP_D);
         }
     }
 
@@ -943,7 +942,7 @@ static void record_indirect_draw_ex(VkCommandBuffer cb, VkBuffer indBuf, VkDevic
                                     uint32_t drawCount, uint32_t stride, bool indexed, bool hasCount) {
     wa_prepare_draw(cb);
     if (__atomic_load_n(&g_divPipeCount, __ATOMIC_ACQUIRE) == 0) {
-        __sync_fetch_and_add(&g_m13_stats[indexed ? 9 : 8], 1);
+        m13_inc_stat(indexed ? M13_STAT_DRAW_IIND : M13_STAT_DRAW_IND);
         if (hasCount) wa_emit_draw_indirect_count(cb, indBuf, indOffset, cntBuf, cntOffset, drawCount, stride, indexed);
         else wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);
         return;
@@ -951,7 +950,7 @@ static void record_indirect_draw_ex(VkCommandBuffer cb, VkBuffer indBuf, VkDevic
     DivCb *dc = find_dcb(cb);
     VkDevice dev = dc ? dc->dev : get_any_ddev();
     if (dev) load_dev_procs(dev);
-    __sync_fetch_and_add(&g_m13_stats[indexed ? 9 : 8], 1);
+    m13_inc_stat(indexed ? M13_STAT_DRAW_IIND : M13_STAT_DRAW_IND);
     if (!dc) {
         if (hasCount) wa_emit_draw_indirect_count(cb, indBuf, indOffset, cntBuf, cntOffset, drawCount, stride, indexed);
         else wa_emit_draw_indirect(cb, indBuf, indOffset, drawCount, stride, indexed);
@@ -982,7 +981,7 @@ static void record_indirect_draw_ex(VkCommandBuffer cb, VkBuffer indBuf, VkDevic
     for (int k = 0; k < ruleCount; k++) {
         DivRule *rl = &rules[k];
         uint32_t b = rl->binding;
-        if (b >= 32 || !dc->boundBufs[b] || (rl->stride % 4) != 0) { __sync_fetch_and_add(&g_m13_stats[12], 1); continue; }
+        if (b >= 32 || !dc->boundBufs[b] || (rl->stride % 4) != 0) { m13_inc_stat(M13_STAT_DIV_MISS); continue; }
         VkBuffer bOut = VK_NULL_HANDLE; VkDeviceSize oOut = 0;
         if (do_expansion_for_binding(dev, dc, dd, rl, 0, (uint32_t)(dc->boundOffs[b] & 0xffffffffu),
                                      expMode, indBuf, (uint32_t)(indOffset & 0xffffffffu), stride / 4, drawCount,
@@ -1003,7 +1002,7 @@ static void record_indirect_draw_ex(VkCommandBuffer cb, VkBuffer indBuf, VkDevic
             r_cbp(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, fallbackPipe);
             swappedPipe = true;
         }
-        __sync_fetch_and_add(&g_m13_stats[11], 1);
+        m13_inc_stat(M13_STAT_DIV_EXP_I);
     }
 
     if (hasCount) wa_emit_draw_indirect_count(cb, indBuf, indOffset, cntBuf, cntOffset, drawCount, stride, indexed);
@@ -1233,7 +1232,7 @@ void div_on_destroy_device(VkDevice dev) {
 }
 
 VkResult div_QueueSubmit(VkQueue q, uint32_t count, const VkSubmitInfo *sis, VkFence f) {
-    __sync_fetch_and_add(&g_m13_stats[14], 1); m13_stat_tick();
+    m13_inc_stat(M13_STAT_SUBMIT); m13_stat_tick();
     if (!r_qs) {
         VkDevice dev = get_any_ddev();
         if (dev) load_dev_procs(dev);
@@ -1279,7 +1278,7 @@ VkResult div_QueueSubmit(VkQueue q, uint32_t count, const VkSubmitInfo *sis, VkF
 }
 
 VkResult div_QueueSubmit2(VkQueue q, uint32_t count, const VkSubmitInfo2 *sis, VkFence f) {
-    __sync_fetch_and_add(&g_m13_stats[14], 1); m13_stat_tick();
+    m13_inc_stat(M13_STAT_SUBMIT); m13_stat_tick();
     if (!r_qs2) {
         VkDevice dev = get_any_ddev();
         if (dev) load_dev_procs(dev);
