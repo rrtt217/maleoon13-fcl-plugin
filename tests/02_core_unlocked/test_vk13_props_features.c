@@ -27,6 +27,20 @@ int main(void) {
         m13_fail(&ctx, "Vulkan13Properties mismatch");
     }
 
+    /* CTS pre-fills VkPhysicalDeviceVulkan13Properties with 0xFF and compares against 0x00 fill */
+    VkPhysicalDeviceVulkan13Properties p13FF;
+    memset(&p13FF, 0xFF, sizeof(p13FF));
+    p13FF.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+    p13FF.pNext = NULL;
+    VkPhysicalDeviceProperties2 p2FF = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p13FF };
+    ctx.vkGetPhysicalDeviceProperties2(ctx.pd, &p2FF);
+    if (p13FF.maxBufferSize != p13.maxBufferSize ||
+        p13FF.minSubgroupSize != p13.minSubgroupSize ||
+        p13FF.maxSubgroupSize != p13.maxSubgroupSize ||
+        p13FF.requiredSubgroupSizeStages != p13.requiredSubgroupSizeStages) {
+        m13_fail(&ctx, "Vulkan13Properties 0xFF pre-fill mismatch");
+    }
+
     /* Query Vulkan11/13 + ProtectedMemory + all standalone unlocked/disabled feature structs */
     VkPhysicalDeviceProtectedMemoryFeatures fpm = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES };
     VkPhysicalDeviceVulkan11Features f11 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &fpm };
@@ -81,6 +95,40 @@ int main(void) {
     f11.pNext = &fpm;
     fpm.pNext = NULL;
     if (m13_init_dev(&ctx, &f11, 0, NULL, NULL) != 0) return 2;
+
+    /* Per-device vkGetDeviceProcAddr extension gating: non-enabled KHR/EXT commands must return NULL,
+     * while unsuffixed core 1.3 commands remain available. */
+    if (ctx.gdpa(ctx.dev, "vkCmdPushDescriptorSetKHR") != NULL ||
+        ctx.gdpa(ctx.dev, "vkBindBufferMemory2KHR") != NULL ||
+        ctx.gdpa(ctx.dev, "vkCmdBeginRenderingKHR") != NULL ||
+        ctx.gdpa(ctx.dev, "vkCmdSetLogicOpEXT") != NULL ||
+        ctx.gdpa(ctx.dev, "vkCmdSetPatchControlPointsEXT") != NULL) {
+        m13_fail(&ctx, "GDPA returned non-NULL for disabled extension command");
+    }
+    if (ctx.gdpa(ctx.dev, "vkCmdBeginRendering") == NULL ||
+        ctx.gdpa(ctx.dev, "vkBindBufferMemory2") == NULL) {
+        m13_fail(&ctx, "GDPA missing core 1.3 command");
+    }
+
+    /* Verify EDS2 entry points return valid pointers when VK_EXT_extended_dynamic_state2 is enabled */
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &prio };
+    const char *eds2Exts[] = { "VK_EXT_extended_dynamic_state2" };
+    VkDevice devEds2 = VK_NULL_HANDLE;
+    if (ctx.vkCreateDevice(ctx.pd, &(VkDeviceCreateInfo){
+            VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, 1, eds2Exts, NULL
+        }, NULL, &devEds2) != VK_SUCCESS || !devEds2) {
+        m13_fail(&ctx, "create EDS2 device");
+    } else {
+        if (ctx.gdpa(devEds2, "vkCmdSetLogicOpEXT") == NULL ||
+            ctx.gdpa(devEds2, "vkCmdSetPatchControlPointsEXT") == NULL) {
+            m13_fail(&ctx, "GDPA missing EDS2 commands when enabled");
+        }
+        if (ctx.gdpa(devEds2, "vkCmdPushDescriptorSetKHR") != NULL) {
+            m13_fail(&ctx, "GDPA leaked push_descriptor on EDS2-only device");
+        }
+        ((PFN_vkDestroyDevice)ctx.gdpa(devEds2, "vkDestroyDevice"))(devEds2, NULL);
+    }
 
     m13_destroy(&ctx);
     if (ctx.fails) return 10;

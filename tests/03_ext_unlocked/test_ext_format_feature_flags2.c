@@ -16,13 +16,15 @@ int main(void) {
         VK_FORMAT_D32_SFLOAT,
     };
     VkFormatProperties3 rgbaFp3 = { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 };
+    VkFormatProperties3 d32Fp3 = { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 };
     for (size_t i = 0; i < sizeof(fmts) / sizeof(fmts[0]); i++) {
         VkFormatProperties3 fp3 = { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 };
         VkFormatProperties2 fp2 = { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &fp3 };
         ctx.vkGetPhysicalDeviceFormatProperties2(ctx.pd, fmts[i], &fp2);
-        if ((uint32_t)fp3.linearTilingFeatures != fp2.formatProperties.linearTilingFeatures ||
-            (uint32_t)fp3.optimalTilingFeatures != fp2.formatProperties.optimalTilingFeatures ||
-            (uint32_t)fp3.bufferFeatures != fp2.formatProperties.bufferFeatures) {
+        /* Vulkan 1.0 VkFormatFeatureFlags occupies bits 0..30 (bit 31 is VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT). */
+        if (((uint32_t)fp3.linearTilingFeatures & 0x7FFFFFFFu) != fp2.formatProperties.linearTilingFeatures ||
+            ((uint32_t)fp3.optimalTilingFeatures & 0x7FFFFFFFu) != fp2.formatProperties.optimalTilingFeatures ||
+            ((uint32_t)fp3.bufferFeatures & 0x7FFFFFFFu) != fp2.formatProperties.bufferFeatures) {
             printf("[FAIL] fmt=%d mismatch fp2=(0x%x,0x%x,0x%x) fp3=(0x%" PRIx64 ",0x%" PRIx64 ",0x%" PRIx64 ")\n",
                    fmts[i],
                    fp2.formatProperties.linearTilingFeatures,
@@ -34,6 +36,7 @@ int main(void) {
             ctx.fails++;
         }
         if (fmts[i] == VK_FORMAT_R8G8B8A8_UNORM) rgbaFp3 = fp3;
+        if (fmts[i] == VK_FORMAT_D32_SFLOAT) d32Fp3 = fp3;
     }
 
     const VkFormatFeatureFlags2 needBits =
@@ -44,6 +47,21 @@ int main(void) {
     if ((rgbaFp3.optimalTilingFeatures & needBits) != needBits) {
         printf("[FAIL] R8G8B8A8_UNORM missing expected optimal bits: 0x%" PRIx64 "\n",
                (uint64_t)rgbaFp3.optimalTilingFeatures);
+        ctx.fails++;
+    }
+    const VkFormatFeatureFlags2 rwBits =
+        VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+        VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+    if ((rgbaFp3.linearTilingFeatures & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT) &&
+        (rgbaFp3.linearTilingFeatures & rwBits) != rwBits) {
+        printf("[FAIL] R8G8B8A8_UNORM linear missing STORAGE_READ/WRITE_WITHOUT_FORMAT: 0x%" PRIx64 "\n",
+               (uint64_t)rgbaFp3.linearTilingFeatures);
+        ctx.fails++;
+    }
+    if ((d32Fp3.linearTilingFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT) &&
+        !(d32Fp3.linearTilingFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT)) {
+        printf("[FAIL] D32_SFLOAT linear missing SAMPLED_IMAGE_DEPTH_COMPARISON_BIT: 0x%" PRIx64 "\n",
+               (uint64_t)d32Fp3.linearTilingFeatures);
         ctx.fails++;
     }
 

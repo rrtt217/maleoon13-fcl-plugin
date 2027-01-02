@@ -34,6 +34,8 @@ int main(void) {
     M13_DP(&ctx, PFN_vkCmdEndRenderingKHR, vkCmdEndRenderingKHR);
     M13_DP(&ctx, PFN_vkCmdBindPipeline, vkCmdBindPipeline);
     M13_DP(&ctx, PFN_vkCmdBindVertexBuffers2, vkCmdBindVertexBuffers2);
+    M13_DP(&ctx, PFN_vkCmdSetViewport, vkCmdSetViewport);
+    M13_DP(&ctx, PFN_vkCmdSetScissor, vkCmdSetScissor);
     M13_DP(&ctx, PFN_vkCmdDraw, vkCmdDraw);
     M13_DP(&ctx, PFN_vkCmdPipelineBarrier, vkCmdPipelineBarrier);
     M13_DP(&ctx, PFN_vkCmdCopyImageToBuffer, vkCmdCopyImageToBuffer);
@@ -173,6 +175,102 @@ int main(void) {
     if (r != VK_SUCCESS || p[0] != 0 || p[1] != 255 || p[2] != 0 || p[3] != 255) {
         m13_fail(&ctx, "case4b+4c split BindVertexBuffers2 / VK_WHOLE_SIZE");
     }
+
+    /* ---- Bug 4d: TBDR split-VS dynamic stride (binding 0 = col stride=0, binding 1 = pos stride=16)
+     * Also destroys VkShaderModule right after pipeline creation to verify deferred handle release. ---- */
+    VkShaderModule smV2 = m13_load_sm(&ctx, "vb2_dual_v.spv");
+    VkShaderModule smF2 = m13_load_sm(&ctx, "vb2_dual_f.spv");
+    VkPipelineShaderStageCreateInfo stages2[2] = {
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, smV2, "main" },
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, smF2, "main" },
+    };
+    VkVertexInputBindingDescription bdsSwap[2] = {
+        { 0, 99, VK_VERTEX_INPUT_RATE_VERTEX },
+        { 1, 99, VK_VERTEX_INPUT_RATE_VERTEX },
+    };
+    VkVertexInputAttributeDescription adsSwap[2] = {
+        { 0, 1, VK_FORMAT_R32G32_SFLOAT, 0 },        /* pos -> binding 1 (Position Shader slot 0) */
+        { 1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0 },  /* col -> binding 0 (Varying Shader slot 0) */
+    };
+    VkPipelineVertexInputStateCreateInfo viSwap = {
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, NULL, 0, 2, bdsSwap, 2, adsSwap
+    };
+    VkGraphicsPipelineCreateInfo gciSwap = gciDyn;
+    gciSwap.pStages = stages2;
+    gciSwap.pVertexInputState = &viSwap;
+    VkPipeline pipeSwap = VK_NULL_HANDLE;
+    vkCreateGraphicsPipelines(ctx.dev, VK_NULL_HANDLE, 1, &gciSwap, NULL, &pipeSwap);
+    vkDestroyShaderModule(ctx.dev, smV2, NULL);
+    vkDestroyShaderModule(ctx.dev, smF2, NULL);
+
+    /* Put blue (0,0,1,1) in vp1[0..3] with stride=0; pos in vp0 with stride=16 */
+    vp1[0] = 0.0f; vp1[1] = 0.0f; vp1[2] = 1.0f; vp1[3] = 1.0f;
+    m13_begin_cb(&ctx);
+    barrier_img(vkCmdPipelineBarrier, ctx.cb, colImg, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    vkCmdBeginRenderingKHR(ctx.cb, &riCol);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeSwap);
+    VkBuffer bsSwap[2] = { vb1, vb0 };
+    VkDeviceSize offsSwap[2] = { 0, 0 };
+    VkDeviceSize szsSwap[2] = { 64, 64 };
+    VkDeviceSize strSwap[2] = { 0, 16 };
+    vkCmdBindVertexBuffers2(ctx.cb, 0, 2, bsSwap, offsSwap, szsSwap, strSwap);
+    vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+    vkCmdEndRenderingKHR(ctx.cb);
+    barrier_img(vkCmdPipelineBarrier, ctx.cb, colImg, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    vkCmdCopyImageToBuffer(ctx.cb, colImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &bicCol);
+    r = m13_submit_wait(&ctx);
+    p = &px[(8 * W + 8) * 4];
+    printf("[vb2 case4d split-VS stride 0/16] r=%d px=(%u,%u,%u,%u) expect (0,0,255,255)\n", r, p[0], p[1], p[2], p[3]);
+    if (r != VK_SUCCESS || p[0] != 0 || p[1] != 0 || p[2] != 255 || p[3] != 255) {
+        m13_fail(&ctx, "case4d TBDR split-VS dynamic stride");
+    }
+    vkDestroyPipeline(ctx.dev, pipeSwap, NULL);
+
+    /* ---- Double static bind: re-binding same pipeline must restore static scissor overwritten by vkCmdSetScissor ---- */
+    vp1[0] = 0.0f; vp1[1] = 1.0f; vp1[2] = 0.0f; vp1[3] = 1.0f;
+    VkDynamicState dynVpOnly = VK_DYNAMIC_STATE_VIEWPORT;
+    VkPipelineDynamicStateCreateInfo dsiVpOnly = {
+        VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 1, &dynVpOnly
+    };
+    VkGraphicsPipelineCreateInfo gciDouble = gciStat;
+    gciDouble.pDynamicState = &dsiVpOnly;
+    VkPipeline pipeDouble = VK_NULL_HANDLE;
+    vkCreateGraphicsPipelines(ctx.dev, VK_NULL_HANDLE, 1, &gciDouble, NULL, &pipeDouble);
+
+    m13_begin_cb(&ctx);
+    barrier_img(vkCmdPipelineBarrier, ctx.cb, colImg, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    vkCmdBeginRenderingKHR(ctx.cb, &riCol);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeDouble);
+    VkRect2D badSc = { {0, 0}, {1, 1} };
+    vkCmdSetScissor(ctx.cb, 0, 1, &badSc);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeDouble);
+    vkCmdSetViewport(ctx.cb, 0, 1, &vp);
+    VkBuffer bs2[2] = { vb0, vb1 };
+    VkDeviceSize offs2[2] = { 0, 0 };
+    vkCmdBindVertexBuffers2(ctx.cb, 0, 2, bs2, offs2, NULL, NULL);
+    vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+    vkCmdEndRenderingKHR(ctx.cb);
+    barrier_img(vkCmdPipelineBarrier, ctx.cb, colImg, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    vkCmdCopyImageToBuffer(ctx.cb, colImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &bicCol);
+    r = m13_submit_wait(&ctx);
+    p = &px[(8 * W + 8) * 4];
+    printf("[vb2 double_static_bind] r=%d px=(%u,%u,%u,%u) expect (0,255,0,255)\n", r, p[0], p[1], p[2], p[3]);
+    if (r != VK_SUCCESS || p[0] != 0 || p[1] != 255 || p[2] != 0 || p[3] != 255) {
+        m13_fail(&ctx, "double_static_bind static scissor restore");
+    }
+    vkDestroyPipeline(ctx.dev, pipeDouble, NULL);
 
     /* ---- Bug 5a: BeginRendering with both pDepth (stencil=0x11) and pStencil (stencil=0x5a) ---- */
     VkBufferImageCopy bicSten = { 0, 0, 0, {VK_IMAGE_ASPECT_STENCIL_BIT,0,0,1}, {0,0,0}, {W,H,1} };
